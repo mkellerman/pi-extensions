@@ -13,6 +13,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `devil` | `/devil [prompt]` | Argue the strongest opposing position |
 | `focus` | `/focus [prompt]` | Address only the specific request |
 | `ghost` | `/ghost [prompt]` | Rewrite in a natural human voice |
+| `godmode` | `/godmode [prompt]` | Answer directly and completely |
 
 ## Develop
 
