@@ -17,6 +17,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `matrix` | `/matrix [prompt]` | Map a system and its relationships |
 | `modelx` | `/modelx [provider/model]` | Select models and toggle persistent visibility |
 | `permissions` | `/permissions [tool]` | Enable or disable session tools |
+| `roast` | `/roast [prompt]` | Give blunt, constructive criticism |
 
 ## Develop
 
