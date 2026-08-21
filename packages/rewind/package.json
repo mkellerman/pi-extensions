@@ -6,6 +6,7 @@
   "keywords": ["pi-package", "pi-extension"],
   "scripts": {
     "check": "tsc -p tsconfig.json",
+    "test": "vitest run",
     "pack:check": "npm pack --dry-run"
   },
   "peerDependencies": {
