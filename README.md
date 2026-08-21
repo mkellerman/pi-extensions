@@ -1,0 +1,32 @@
+# pi-extensions
+
+An npm-workspaces monorepo for independently installable [pi](https://github.com/earendil-works/pi) extensions.
+
+## Commands
+
+| Package | Command | Behavior |
+| --- | --- | --- |
+
+## Develop
+
+```bash
+npm install
+npm run check
+pi -e ./packages/<name>/src/index.ts
+```
+
+## Install
+
+Install one package:
+
+```bash
+pi install ./packages/<name>
+```
+
+Or test one without installing it:
+
+```bash
+pi -e ./packages/<name>/src/index.ts
+```
+
+Runtime npm packages belong in the package's `dependencies`; pi core packages belong in `peerDependencies` with `"*"`.
