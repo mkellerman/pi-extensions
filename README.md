@@ -19,6 +19,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `permissions` | `/permissions [tool]` | Enable or disable session tools |
 | `roast` | `/roast [prompt]` | Give blunt, constructive criticism |
 | `silent` | `/silent [prompt]` | Return only the final artifact |
+| `steal` | `/steal [prompt]` | Extract and apply reusable patterns |
 
 ## Develop
 
