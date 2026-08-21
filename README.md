@@ -18,6 +18,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `modelx` | `/modelx [provider/model]` | Select models and toggle persistent visibility |
 | `permissions` | `/permissions [tool]` | Enable or disable session tools |
 | `roast` | `/roast [prompt]` | Give blunt, constructive criticism |
+| `silent` | `/silent [prompt]` | Return only the final artifact |
 
 ## Develop
 
