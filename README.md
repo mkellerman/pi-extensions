@@ -19,6 +19,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `permissions` | `/permissions [tool]` | Enable or disable session tools |
 | `roast` | `/roast [prompt]` | Give blunt, constructive criticism |
 | `silent` | `/silent [prompt]` | Return only the final artifact |
+| `steal` | `/steal [locate\|extract\|build\|...]` | Port a feature from another coding agent into a pi extension (or extract patterns) |
 
 ## Develop
 
@@ -26,6 +27,12 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 npm install
 npm run check
 pi -e ./packages/<name>/src/index.ts
+```
+
+When adding a package, link its source directory so Pi discovers it after `/reload`:
+
+```bash
+ln -s ../../packages/<name>/src .pi/extensions/<name>
 ```
 
 ## Install
