@@ -167,8 +167,11 @@ or consequence clause — \`failure_scenario\`, and \`category\` — a short keb
 that produced it (\`correctness\`, \`simplification\`, \`efficiency\`,
 \`reuse\`, \`altitude\`, \`conventions\`, or a more specific slug like
 \`test-coverage\` when one fits better). If more than ${cap} survive, keep the ${cap} most
-severe. If nothing survives your self-check, call it with an empty array. Do
-not also print the findings as text — the tool call is the report.
+severe. If nothing survives your self-check, call it with an empty array.
+
+After the tool call, also restate the findings in your final reply — one line
+each, \`file:line — summary\` — so they stay visible in sessions that do not
+render tool output. If nothing survived, say so in one line.
 `;
 
 /** Build a single-pass inline review for levels above low. */
@@ -291,8 +294,10 @@ comments were not posted.
 
 const REREPORT = `call ${REPORT_TOOL} again with the same findings, each
 carrying an \`outcome\`: \`fixed\`, \`no_change_needed\` (the finding was wrong or
-already handled), or \`skipped\` (real but not applied). Do not repeat the
-findings as text`;
+already handled), or \`skipped\` (real but not applied). After the call, restate
+each finding in your final reply — one line each, \`file:line — outcome —
+summary\` — so the outcomes stay visible in sessions that do not render tool
+output`;
 
 export function fixInstructions(usesReportTool: boolean): string {
 	return `
@@ -306,7 +311,7 @@ Skip any finding whose fix would change intended behavior, require changes well
 outside the reviewed diff, or that you judge to be a false positive — note the
 skip rather than arguing with it. ${
 		usesReportTool
-			? `Then ${REREPORT}; after the call, give one line per skipped finding saying why.`
+			? `Then ${REREPORT}, adding a short reason on each \`skipped\` line.`
 			: `Finish with a brief summary of what was fixed
 and what was skipped.`
 	}
