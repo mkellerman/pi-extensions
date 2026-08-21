@@ -12,6 +12,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `code-review` | `/code-review [level] [--fix] [--comment] [target]` | Precision-focused diff review with configurable effort levels |
 | `devil` | `/devil [prompt]` | Argue the strongest opposing position |
 | `focus` | `/focus [prompt]` | Address only the specific request |
+| `ghost` | `/ghost [prompt]` | Rewrite in a natural human voice |
 
 ## Develop
 
