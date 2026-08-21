@@ -22,6 +22,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `roast` | `/roast [prompt]` | Give blunt, constructive criticism |
 | `silent` | `/silent [prompt]` | Return only the final artifact |
 | `steal` | `/steal [locate\|extract\|build\|...]` | Port a feature from another coding agent into a pi extension (or extract patterns) |
+| `websearch` | `/websearch [query]` | Web search & fetch using provider auth configured in pi (adds `web_search`/`web_fetch` tools) |
 
 ## Develop
 
