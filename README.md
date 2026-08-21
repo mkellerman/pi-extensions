@@ -16,6 +16,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `godmode` | `/godmode [prompt]` | Answer directly and completely |
 | `matrix` | `/matrix [prompt]` | Map a system and its relationships |
 | `modelx` | `/modelx [provider/model]` | Select models and toggle persistent visibility |
+| `permissions` | `/permissions [tool]` | Enable or disable session tools |
 
 ## Develop
 
