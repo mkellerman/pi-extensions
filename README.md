@@ -10,6 +10,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `brief` | `/brief [prompt]` | Use the fewest correct words |
 | `clear` | `/clear` | Start a new session (alias for `/new`) |
 | `code-review` | `/code-review [level] [--fix] [--comment] [target]` | Precision-focused diff review with configurable effort levels |
+| `devil` | `/devil [prompt]` | Argue the strongest opposing position |
 
 ## Develop
 
