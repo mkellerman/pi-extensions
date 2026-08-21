@@ -1,0 +1,19 @@
+{
+  "name": "@mkellerman/pi-rewind",
+  "version": "0.1.0",
+  "description": "Return to an earlier prompt in a Pi session",
+  "type": "module",
+  "keywords": ["pi-package", "pi-extension"],
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "pack:check": "npm pack --dry-run"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "files": ["src", "README.md"]
+}
