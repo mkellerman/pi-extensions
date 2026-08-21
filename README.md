@@ -15,6 +15,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `ghost` | `/ghost [prompt]` | Rewrite in a natural human voice |
 | `godmode` | `/godmode [prompt]` | Answer directly and completely |
 | `matrix` | `/matrix [prompt]` | Map a system and its relationships |
+| `modelx` | `/modelx [provider/model]` | Select models and toggle persistent visibility |
 
 ## Develop
 
