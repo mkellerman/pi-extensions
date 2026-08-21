@@ -18,6 +18,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `matrix` | `/matrix [prompt]` | Map a system and its relationships |
 | `modelx` | `/modelx [provider/model]` | Select models and toggle persistent visibility |
 | `permissions` | `/permissions [tool]` | Enable or disable session tools |
+| `rewind` | `/rewind` | Return to an earlier prompt for revision |
 | `roast` | `/roast [prompt]` | Give blunt, constructive criticism |
 | `silent` | `/silent [prompt]` | Return only the final artifact |
 | `steal` | `/steal [locate\|extract\|build\|...]` | Port a feature from another coding agent into a pi extension (or extract patterns) |
