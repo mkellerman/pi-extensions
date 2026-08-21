@@ -6,6 +6,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 
 | Package | Command | Behavior |
 | --- | --- | --- |
+| `artifacts` | `/artifacts [prompt]` | Format a standalone artifact |
 | `clear` | `/clear` | Start a new session (alias for `/new`) |
 
 ## Develop
