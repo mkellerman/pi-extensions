@@ -1,0 +1,20 @@
+{
+  "name": "@mkellerman/pi-btw",
+  "version": "0.1.0",
+  "description": "Ask context-aware side questions without steering the main conversation",
+  "type": "module",
+  "keywords": ["pi-package", "pi-extension"],
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "pack:check": "npm pack --dry-run"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "files": ["src", "README.md"]
+}
