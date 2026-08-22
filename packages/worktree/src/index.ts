@@ -220,7 +220,12 @@ async function listWorktrees(pi: ExtensionAPI, ctx: ExtensionCommandContext): Pr
   ctx.ui.notify(items.map((item) => `${item.path}  ${item.branch ?? (item.detached ? "detached" : item.head?.slice(0, 8) ?? "")}`).join("\n") || "No worktrees", "info");
 }
 
-async function mergeWorktree(pi: ExtensionAPI, ctx: ExtensionCommandContext, requested: string): Promise<void> {
+async function mergeWorktree(
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+  requested: string,
+  autostash: boolean,
+): Promise<void> {
   const currentRoot = await repositoryRoot(pi, ctx.cwd);
   let destination = currentRoot;
   let source: Worktree;
@@ -248,7 +253,13 @@ async function mergeWorktree(pi: ExtensionAPI, ctx: ExtensionCommandContext, req
   }
 
   if (source.path === destination) throw new Error("Cannot merge a checkout into itself");
-  if (await isDirty(pi, source.path)) throw new Error("Commit the work inside the worktree first");
+  const sourceDirty = await isDirty(pi, source.path);
+  if (sourceDirty && !autostash) {
+    const command = source.path === currentRoot
+      ? "/worktree merge --autostash"
+      : `/worktree merge ${source.path} --autostash`;
+    throw new Error(`Commit the work inside the worktree first, or rerun \`${command}\` to preserve it temporarily`);
+  }
   const destinationDirty = await isDirty(pi, destination);
   const ref = source.branch ?? source.head;
   if (!ref) throw new Error("Could not determine what to merge");
@@ -268,6 +279,19 @@ async function mergeWorktree(pi: ExtensionAPI, ctx: ExtensionCommandContext, req
   );
   if (!confirmed) return;
 
+  let stashedSource = false;
+  if (sourceDirty) {
+    const stashed = await git(pi, source.path, [
+      "stash",
+      "push",
+      "--include-untracked",
+      "--message",
+      "pi-worktree source autostash",
+    ]);
+    if (stashed.code !== 0) throw new Error(stashed.stderr.trim() || "Could not autostash source changes");
+    stashedSource = true;
+  }
+
   let stashedDestination = false;
   if (destinationDirty) {
     const stashConfirmed = await ctx.ui.confirm(
@@ -286,26 +310,40 @@ async function mergeWorktree(pi: ExtensionAPI, ctx: ExtensionCommandContext, req
     stashedDestination = true;
   }
 
+  const restoreSource = async (stashRef: string): Promise<string | undefined> => {
+    if (!stashedSource) return undefined;
+    const restored = await git(pi, source.path, ["stash", "pop", "--index", stashRef], 60_000);
+    return restored.code === 0
+      ? undefined
+      : ` Source changes could not be restored automatically; they remain in ${stashRef}.`;
+  };
+
   const merged = await git(pi, destination, ["merge", ref], 60_000);
   if (merged.code !== 0) {
+    const sourceRestoreNote = await restoreSource(stashedDestination ? "stash@{1}" : "stash@{0}");
     const stashNote = stashedDestination ? " Destination changes remain saved in stash@{0}." : "";
     const status = await git(pi, destination, ["status", "--porcelain"]);
     if (/^(DD|AU|UD|UA|DU|AA|UU) /m.test(status.stdout)) {
       throw new Error(
-        `Merge stopped on conflicts in ${destination}. Resolve them and run \`git commit\`, or run \`git merge --abort\`.${stashNote}`,
+        `Merge stopped on conflicts in ${destination}. Resolve them and run \`git commit\`, or run \`git merge --abort\`.${stashNote}${sourceRestoreNote ?? ""}`,
       );
     }
-    throw new Error(`${merged.stderr.trim() || merged.stdout.trim() || "Merge failed"}${stashNote}`);
+    throw new Error(
+      `${merged.stderr.trim() || merged.stdout.trim() || "Merge failed"}${stashNote}${sourceRestoreNote ?? ""}`,
+    );
   }
 
   if (stashedDestination) {
     const restored = await git(pi, destination, ["stash", "pop", "--index", "stash@{0}"], 60_000);
     if (restored.code !== 0) {
+      const sourceRestoreNote = await restoreSource("stash@{1}");
       throw new Error(
-        `Merge succeeded, but destination changes could not be fully restored in ${destination}. The stash was kept as stash@{0}; inspect the checkout and resolve any conflicts.`,
+        `Merge succeeded, but destination changes could not be fully restored in ${destination}. The stash was kept as stash@{0}; inspect the checkout and resolve any conflicts.${sourceRestoreNote ?? ""}`,
       );
     }
   }
+  const sourceRestoreNote = await restoreSource("stash@{0}");
+  if (sourceRestoreNote) throw new Error(`Merge succeeded.${sourceRestoreNote}`);
   ctx.ui.notify(`Merged ${source.branch ?? ref.slice(0, 8)} into ${destination}`, "info");
   if (source.path === currentRoot) {
     ctx.ui.notify(`The current worktree remains at ${source.path}. Switch to ${destination} before removing it.`, "info");
@@ -366,7 +404,12 @@ export default function extension(pi: ExtensionAPI): void {
         if (args === "list") return await listWorktrees(pi, ctx);
         if (args === "remove" || args.startsWith("remove ")) return await removeWorktree(pi, ctx, args.slice(6).trim());
         if (args === "switch" || args.startsWith("switch ")) return await switchWorktree(pi, ctx, args.slice(6).trim());
-        if (args === "merge" || args.startsWith("merge ")) return await mergeWorktree(pi, ctx, args.slice(5).trim());
+        if (args === "merge" || args.startsWith("merge ")) {
+          const mergeArgs = args.slice(5).trim();
+          const autostash = /(?:^|\s)--autostash(?=\s|$)/.test(mergeArgs);
+          const requested = mergeArgs.replace(/(?:^|\s)--autostash(?=\s|$)/, " ").trim();
+          return await mergeWorktree(pi, ctx, requested, autostash);
+        }
         if (!ctx.hasUI && !args) throw new Error("Usage: /worktree <task>");
         const task = args || await ctx.ui.input("Worktree task", "Short name for this isolated checkout");
         if (!task?.trim()) return;

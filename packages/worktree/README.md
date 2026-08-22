@@ -12,7 +12,7 @@ pi install ./packages/worktree
 /worktree [task]          create an isolated checkout from HEAD
 /worktree list            show every worktree registered to the repository
 /worktree switch [path]   continue this conversation in another worktree
-/worktree merge [path]    merge commits between the current and another checkout
+/worktree merge [path] [--autostash]  merge commits between checkouts
 /worktree remove <path>   remove a worktree after confirmation
 ```
 
@@ -57,7 +57,7 @@ Optional setup and teardown commands live in a committed `.pi/worktree.json` at 
 
 ## Merging back
 
-`/worktree merge <path>` merges that worktree's commits (its branch, or its detached HEAD) into the current checkout. When run without a path from a secondary worktree, `/worktree merge` reverses the direction: it merges the current worktree into the repository's primary checkout. The source must be committed. If the destination has tracked or untracked changes, the command offers to stash them, performs the merge, and restores them with their staged state afterward. It previews commits before confirming, and on merge conflicts leaves the merge in progress with the automatic stash preserved for recovery. After a clean merge from another checkout, the command offers to remove that worktree. A current worktree cannot remove itself, so reverse merge tells you to switch to the primary checkout before removal.
+`/worktree merge <path>` merges that worktree's commits (its branch, or its detached HEAD) into the current checkout. When run without a path from a secondary worktree, `/worktree merge` reverses the direction: it merges the current worktree into the repository's primary checkout. By default the source must be clean; when it is dirty, the command suggests `/worktree merge --autostash`, which temporarily stashes tracked and untracked source changes and restores their staged state after the merge attempt. If the destination has tracked or untracked changes, the command separately offers to stash and restore them. It previews commits before confirming, and on merge conflicts leaves the merge in progress with the automatic stash preserved for recovery. After a clean merge from another checkout, the command offers to remove that worktree. A current worktree cannot remove itself, so reverse merge tells you to switch to the primary checkout before removal.
 
 Create a branch inside the worktree when the work is ready to keep:
 

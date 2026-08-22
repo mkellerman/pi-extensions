@@ -20,7 +20,11 @@ const porcelain = [
 
 function harness(
 	cwd: string,
-	settings: { destinationDirty?: boolean; mergeFails?: boolean } = {},
+	settings: {
+		sourceDirty?: boolean;
+		destinationDirty?: boolean;
+		mergeFails?: boolean;
+	} = {},
 ) {
 	let handler:
 		| ((raw: string, ctx: ExtensionCommandContext) => Promise<void> | void)
@@ -36,7 +40,8 @@ function harness(
 			if (args.join(" ") === "status --porcelain")
 				return {
 					stdout:
-						settings.destinationDirty && options?.cwd === "/repo"
+						(settings.sourceDirty && options?.cwd === "/wt") ||
+						(settings.destinationDirty && options?.cwd === "/repo")
 							? " M README.md\n"
 							: "",
 					stderr: "",
@@ -117,6 +122,46 @@ describe("worktree merge", () => {
 			cwd: "/repo",
 		});
 		expect(h.confirm).toHaveBeenCalledTimes(2);
+	});
+
+	it("suggests autostash when the source worktree is dirty", async () => {
+		const h = harness("/wt", { sourceDirty: true });
+
+		await h.run("merge");
+
+		expect(h.notify).toHaveBeenCalledWith(
+			expect.stringContaining("/worktree merge --autostash"),
+			"error",
+		);
+		expect(h.calls.some((call) => call.args[0] === "merge")).toBe(false);
+	});
+
+	it("autostashes and restores dirty source changes", async () => {
+		const h = harness("/wt", { sourceDirty: true });
+
+		await h.run("merge --autostash");
+
+		expect(h.calls).toContainEqual({
+			command: "git",
+			args: [
+				"stash",
+				"push",
+				"--include-untracked",
+				"--message",
+				"pi-worktree source autostash",
+			],
+			cwd: "/wt",
+		});
+		expect(h.calls).toContainEqual({
+			command: "git",
+			args: ["stash", "pop", "--index", "stash@{0}"],
+			cwd: "/wt",
+		});
+		expect(h.calls).toContainEqual({
+			command: "git",
+			args: ["merge", "feature/reverse-merge"],
+			cwd: "/repo",
+		});
 	});
 
 	it("stashes and restores dirty destination changes around the merge", async () => {
