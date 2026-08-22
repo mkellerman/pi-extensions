@@ -9,6 +9,8 @@ coverage/
 .env.*
 !.env.example
 .pi/tasks/
+.pi/fabric/
+/test-review.md
 .serena/
 
 # Logs and OS files

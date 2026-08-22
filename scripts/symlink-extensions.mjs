@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, mkdirSync, readlinkSync, readdirSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -20,13 +20,33 @@ mkdirSync(extensionsDir, { recursive: true });
 
 const sources = readdirSync(packagesDir, { withFileTypes: true })
   .filter((entry) => entry.isDirectory())
-  .map((entry) => join(packagesDir, entry.name, "src"))
-  .filter((src) => existsSync(join(src, "index.ts")));
+  .flatMap((entry) => {
+    const packageDir = join(packagesDir, entry.name);
+    const manifestPath = join(packageDir, "package.json");
+    if (!existsSync(manifestPath)) {
+      const legacySource = join(packageDir, "src", "index.ts");
+      return existsSync(legacySource) ? [{ name: entry.name, source: dirname(legacySource) }] : [];
+    }
+    let manifest;
+    try {
+      manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch (error) {
+      console.error(`Skipping invalid manifest ${manifestPath}: ${error.message}`);
+      return [];
+    }
+    const extension = manifest.pi?.extensions?.[0];
+    if (typeof extension !== "string") {
+      const legacySource = join(packageDir, "src", "index.ts");
+      return existsSync(legacySource) ? [{ name: entry.name, source: dirname(legacySource) }] : [];
+    }
+    const source = resolve(packageDir, extension);
+    return existsSync(source) ? [{ name: entry.name, source: dirname(source) }] : [];
+  });
 
 let failed = false;
 
-for (const src of sources) {
-  const destination = join(extensionsDir, basename(dirname(src)));
+for (const { name, source: src } of sources) {
+  const destination = join(extensionsDir, name);
   const linkTarget = scope === "local" ? relative(extensionsDir, src) : src;
 
   try {
