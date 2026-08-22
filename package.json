@@ -7,7 +7,9 @@
   ],
   "scripts": {
     "check": "npm run check --workspaces --if-present",
-    "pack:check": "npm run pack:check --workspaces --if-present"
+    "pack:check": "npm run pack:check --workspaces --if-present",
+    "symlink:local": "node scripts/symlink-extensions.mjs local",
+    "symlink:global": "node scripts/symlink-extensions.mjs global"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "^0.84.2",
