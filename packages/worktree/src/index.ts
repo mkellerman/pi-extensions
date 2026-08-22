@@ -221,43 +221,66 @@ async function listWorktrees(pi: ExtensionAPI, ctx: ExtensionCommandContext): Pr
 }
 
 async function mergeWorktree(pi: ExtensionAPI, ctx: ExtensionCommandContext, requested: string): Promise<void> {
-  const root = await repositoryRoot(pi, ctx.cwd);
-  let path = requested;
-  if (!path) {
-    if (!ctx.hasUI) throw new Error("Usage: /worktree merge <path>");
-    path = (await pickWorktree(pi, ctx, root, root)) ?? "";
-    if (!path) return;
+  const currentRoot = await repositoryRoot(pi, ctx.cwd);
+  let destination = currentRoot;
+  let source: Worktree;
+
+  if (!requested) {
+    const listed = await git(pi, currentRoot, ["worktree", "list", "--porcelain"]);
+    if (listed.code !== 0) throw new Error(listed.stderr.trim() || "Could not list worktrees");
+    const worktrees = parseWorktrees(listed.stdout);
+    const primary = worktrees[0];
+    if (!primary) throw new Error("Could not determine the primary checkout");
+
+    if (primary.path !== currentRoot) {
+      const current = worktrees.find((item) => item.path === currentRoot);
+      if (!current) throw new Error("The current checkout is not a registered worktree");
+      source = current;
+      destination = primary.path;
+    } else {
+      if (!ctx.hasUI) throw new Error("Usage: /worktree merge <path>");
+      const path = (await pickWorktree(pi, ctx, currentRoot, currentRoot)) ?? "";
+      if (!path) return;
+      source = await registeredWorktree(pi, ctx, currentRoot, path);
+    }
+  } else {
+    source = await registeredWorktree(pi, ctx, currentRoot, requested);
   }
-  const target = await registeredWorktree(pi, ctx, root, path);
-  if (target.path === root) throw new Error("Cannot merge a checkout into itself");
-  if (await isDirty(pi, target.path)) throw new Error("Commit the work inside the worktree first");
-  if (await isDirty(pi, root)) throw new Error("Commit or stash changes in the primary checkout first");
-  const ref = target.branch ?? target.head;
+
+  if (source.path === destination) throw new Error("Cannot merge a checkout into itself");
+  if (await isDirty(pi, source.path)) throw new Error("Commit the work inside the worktree first");
+  if (await isDirty(pi, destination)) throw new Error("Commit or stash changes in the destination checkout first");
+  const ref = source.branch ?? source.head;
   if (!ref) throw new Error("Could not determine what to merge");
 
-  const pending = await git(pi, root, ["log", "--oneline", `HEAD..${ref}`]);
+  const pending = await git(pi, destination, ["log", "--oneline", `HEAD..${ref}`]);
   if (pending.code !== 0) throw new Error(pending.stderr.trim() || "Could not compare histories");
   const commits = pending.stdout.trim().split("\n").filter(Boolean);
   if (commits.length === 0) {
-    ctx.ui.notify("Nothing to merge: the worktree has no commits ahead of this checkout", "info");
+    ctx.ui.notify("Nothing to merge: the worktree has no commits ahead of the destination checkout", "info");
     return;
   }
   if (!ctx.hasUI) throw new Error("Merging requires an interactive confirmation");
   const preview = commits.slice(0, 12).join("\n") + (commits.length > 12 ? `\n… ${commits.length - 12} more` : "");
-  const confirmed = await ctx.ui.confirm(`Merge ${commits.length} commit${commits.length === 1 ? "" : "s"}?`, `${target.path}\n${preview}`);
+  const confirmed = await ctx.ui.confirm(
+    `Merge ${commits.length} commit${commits.length === 1 ? "" : "s"}?`,
+    `${source.path}\n→ ${destination}\n${preview}`,
+  );
   if (!confirmed) return;
 
-  const merged = await git(pi, root, ["merge", ref], 60_000);
+  const merged = await git(pi, destination, ["merge", ref], 60_000);
   if (merged.code !== 0) {
-    const status = await git(pi, root, ["status", "--porcelain"]);
+    const status = await git(pi, destination, ["status", "--porcelain"]);
     if (/^(DD|AU|UD|UA|DU|AA|UU) /m.test(status.stdout)) {
-      throw new Error(`Merge stopped on conflicts in ${root}. Resolve them and run \`git commit\`, or run \`git merge --abort\`.`);
+      throw new Error(`Merge stopped on conflicts in ${destination}. Resolve them and run \`git commit\`, or run \`git merge --abort\`.`);
     }
     throw new Error(merged.stderr.trim() || merged.stdout.trim() || "Merge failed");
   }
-  ctx.ui.notify(`Merged ${target.branch ?? ref.slice(0, 8)} into ${root}`, "info");
-  if (await ctx.ui.confirm("Remove the merged worktree?", target.path)) {
-    await removeWorktree(pi, ctx, target.path);
+  ctx.ui.notify(`Merged ${source.branch ?? ref.slice(0, 8)} into ${destination}`, "info");
+  if (source.path === currentRoot) {
+    ctx.ui.notify(`The current worktree remains at ${source.path}. Switch to ${destination} before removing it.`, "info");
+  } else if (await ctx.ui.confirm("Remove the merged worktree?", source.path)) {
+    await removeWorktree(pi, ctx, source.path);
   }
 }
 

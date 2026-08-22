@@ -12,13 +12,13 @@ pi install ./packages/worktree
 /worktree [task]          create an isolated checkout from HEAD
 /worktree list            show every worktree registered to the repository
 /worktree switch [path]   continue this conversation in another worktree
-/worktree merge [path]    merge a worktree's commits back into this checkout
+/worktree merge [path]    merge commits between the current and another checkout
 /worktree remove <path>   remove a worktree after confirmation
 ```
 
 With no task, the command asks for a short label. New checkouts live below `~/.pi/worktrees` by default; set `PI_WORKTREE_ROOT` to choose another root. After creating a worktree you are offered a session switch into it; decline and the completion message gives the path instead.
 
-`switch` and `merge` open a picker when no path is given. Switching forks the current session into the worktree — the full conversation history carries over, and the original session is linked as the parent.
+`switch` opens a picker when no path is given. `merge` opens a picker in the primary checkout; in a secondary worktree, bare `/worktree merge` instead merges the current worktree back into the primary checkout. Switching forks the current session into the worktree — the full conversation history carries over, and the original session is linked as the parent.
 
 ## Agent tool
 
@@ -57,7 +57,7 @@ Optional setup and teardown commands live in a committed `.pi/worktree.json` at 
 
 ## Merging back
 
-`/worktree merge <path>` merges the worktree's commits (its branch, or its detached HEAD) into the current checkout. It refuses to run while either side has uncommitted changes, previews the commits before confirming, and on conflicts leaves the merge in progress with instructions to resolve or `git merge --abort`. After a clean merge it offers to remove the worktree.
+`/worktree merge <path>` merges that worktree's commits (its branch, or its detached HEAD) into the current checkout. When run without a path from a secondary worktree, `/worktree merge` reverses the direction: it merges the current worktree into the repository's primary checkout. Both forms refuse to run while either side has uncommitted changes, preview the commits before confirming, and on conflicts leave the merge in progress in the destination with instructions to resolve or `git merge --abort`. After a clean merge from another checkout, the command offers to remove that worktree. A current worktree cannot remove itself, so reverse merge tells you to switch to the primary checkout before removal.
 
 Create a branch inside the worktree when the work is ready to keep:
 
