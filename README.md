@@ -19,6 +19,7 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 | `diff` | `/diff [branch]` | Browse uncommitted or branch changes interactively |
 | `modelx` | `/modelx [provider/model]` | Select models and toggle persistent visibility |
 | `permissions` | `/permissions [tool]` | Enable or disable session tools |
+| `personality` | `/personality [companion\|operator\|neutral]` | Switch the agent's communication style |
 | `rewind` | `/rewind` | Return to an earlier prompt for revision |
 | `roast` | `/roast [prompt]` | Give blunt, constructive criticism |
 | `silent` | `/silent [prompt]` | Return only the final artifact |
