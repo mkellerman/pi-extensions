@@ -113,9 +113,14 @@ describe("McpClient", () => {
 		const client = new McpClient("ws://x", undefined, factory);
 		await connected(socket, client);
 		const pending = client.request("tools/call", {});
+		let closed = false;
+		client.onClose(() => {
+			closed = true;
+		});
 		client.close();
 		await expect(pending).rejects.toThrow(/closed/);
 		expect(client.isConnected).toBe(false);
+		expect(closed).toBe(true);
 	});
 
 	it("fails connect when the socket errors before opening", async () => {

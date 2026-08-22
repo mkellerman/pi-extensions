@@ -21,6 +21,124 @@ The compact `ide_*` tools expose three distinct capability families. Results inc
 
 Project or independent-LSP results are never represented as authoritative VS Code state. Git output is repository state, not the state, grouping, selection, or decorations currently shown by VS Code's SCM UI.
 
+## Quick start
+
+Most features work without an editor connection. Start pi in the project and ask
+for the outcome you want; the model chooses the appropriate `ide_*` tool.
+
+```text
+You: What kind of project is this, and which checks does it define?
+You: Show the current Git status and the last five commits.
+You: Run the declared test script.
+You: Start the dev server and tell me which port it opens.
+You: Open src/index.ts at line 80 in VS Code.
+```
+
+Run `/ide` only when you need state supplied by the connected editor bridge:
+
+```text
+/ide
+```
+
+A successful connection activates `ide_diagnostics` and `ide_execute` for the
+model. They remain inactive—and consume no model tool context—when no editor is
+connected. Disconnecting through `/ide` deactivates them again. The host tools
+remain available because they operate on saved project state independently.
+
+## Interaction examples
+
+### Inspect the workspace
+
+```text
+You: List this workspace to depth 2, excluding hidden files.
+You: Watch packages/api for saved-file changes.
+You: What changed in that watch since the last check?
+```
+
+Use pi's normal `read`, `write`, and edit tools for file contents and mutations.
+`ide_workspace` adds bounded inspection and saved-file change observation; it
+does not see unsaved buffers.
+
+### Work with Git
+
+```text
+You: Show the unstaged diff.
+You: List branches and tell me which one is current.
+You: Stage packages/ide/README.md.
+You: Commit the staged documentation with message "docs: explain IDE usage".
+You: Show unresolved merge conflicts.
+```
+
+Inspection is immediate. Stage, commit, branch, and conflict mutations display a
+confirmation prompt before running.
+
+### Detect and run project scripts
+
+```text
+You: Detect the project manifests and dependency manager.
+You: List package.json scripts.
+You: Run the typecheck script.
+You: Start the dev script, then show its recent output and detected ports.
+You: Stop the process you started.
+```
+
+These are pi-managed subprocesses, not VS Code tasks or integrated terminals.
+Only declared scripts or separately confirmed executable-plus-argv requests run.
+Dependency installation is intentionally unsupported.
+
+### Query an independent language server
+
+```text
+You: Start typescript-language-server --stdio and find workspace symbols matching UserService.
+You: Find references to the symbol at src/auth.ts line 24, column 10.
+You: Preview how the LSP would format src/index.ts.
+You: Preview renaming the symbol at line 24, column 10 to AccountService.
+You: Show available code actions for lines 20 through 25.
+```
+
+`ide_lsp` reads saved files and uses a separate LSP process or configured socket.
+Formatting, rename, and code actions return edit previews; they never apply edits
+automatically. Results may differ from VS Code's own language-server state.
+
+### Launch and navigate VS Code
+
+```text
+You: Check whether the VS Code CLI is available.
+You: Open this workspace in a reused VS Code window.
+You: Open packages/ide/src/index.ts at line 120, column 1.
+You: Show a VS Code diff between src/old.ts and src/new.ts.
+You: List installed VS Code extensions.
+```
+
+CLI operations request launch or navigation. They cannot inspect the active tab,
+unsaved buffers, panels, or post-launch window state.
+
+### Use the connected editor bridge
+
+After `/ide` reports a connection:
+
+```text
+You: Check the current editor diagnostics.
+You: Check diagnostics only for packages/ide/src/index.ts.
+You: Run this Python snippet in the active notebook kernel.
+```
+
+The bridge can also surface editor selections in pi's status and insert explicit
+`@file#Lstart-end` mentions. Diagnostics are whatever the connected bridge reports;
+they are not guaranteed to mirror every item visible in VS Code's Problems panel.
+
+## Tool reference
+
+| Tool | Connection required? | Typical use |
+| --- | --- | --- |
+| `ide_workspace` | No | Inspect and watch saved project files |
+| `ide_git` | No | Inspect or safely mutate repository state |
+| `ide_project` | No | Detect manifests, run scripts, manage dev processes and ports |
+| `ide_lsp` | No | Independent symbols, references, formatting and refactor previews |
+| `ide_vscode` | No | Launch/navigate VS Code through its CLI |
+| `ide_diagnostics` | Yes | Read diagnostics reported by the editor bridge |
+| `ide_execute` | Yes | Execute code in an editor-hosted runtime |
+
 ## Host-layer tools
 
 ### `ide_workspace`
