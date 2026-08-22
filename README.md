@@ -6,6 +6,17 @@ An npm-workspaces monorepo for independently installable [pi](https://github.com
 
 | Package | Command | Behavior |
 | --- | --- | --- |
+| `artifacts` | `/artifacts [prompt]` | Format a standalone artifact |
+| `brief` | `/brief [prompt]` | Use the fewest correct words |
+| `clear` | `/clear` | Start a new session (alias for `/new`) |
+| `code-review` | `/code-review [level] [--fix] [--comment] [target]` | Precision-focused diff review with configurable effort levels |
+| `devil` | `/devil [prompt]` | Argue the strongest opposing position |
+| `focus` | `/focus [prompt]` | Address only the specific request |
+| `ghost` | `/ghost [prompt]` | Rewrite in a natural human voice |
+| `godmode` | `/godmode [prompt]` | Answer directly and completely |
+| `matrix` | `/matrix [prompt]` | Map a system and its relationships |
+| `modelx` | `/modelx [provider/model]` | Select models and toggle persistent visibility |
+| `permissions` | `/permissions [tool]` | Enable or disable session tools |
 
 ## Develop
 

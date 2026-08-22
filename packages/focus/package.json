@@ -1,0 +1,18 @@
+{
+  "name": "@mkellerman/pi-focus",
+  "version": "0.1.0",
+  "description": "Address only the specific request",
+  "type": "module",
+  "keywords": ["pi-package", "pi-extension"],
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "pack:check": "npm pack --dry-run"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "files": ["src", "README.md"]
+}

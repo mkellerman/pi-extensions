@@ -1,0 +1,21 @@
+{
+  "name": "@mkellerman/pi-code-review",
+  "version": "0.1.0",
+  "description": "Precision-focused /code-review with effort levels, finder angles, structured findings, and fix/comment modes",
+  "type": "module",
+  "keywords": ["pi-package", "pi-extension"],
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "pack:check": "npm pack --dry-run"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "dependencies": {
+    "typebox": "^1.3.7"
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "files": ["src", "README.md"]
+}
