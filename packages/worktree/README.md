@@ -57,7 +57,7 @@ Optional setup and teardown commands live in a committed `.pi/worktree.json` at 
 
 ## Merging back
 
-`/worktree merge <path>` merges that worktree's commits (its branch, or its detached HEAD) into the current checkout. When run without a path from a secondary worktree, `/worktree merge` reverses the direction: it merges the current worktree into the repository's primary checkout. Both forms refuse to run while either side has uncommitted changes, preview the commits before confirming, and on conflicts leave the merge in progress in the destination with instructions to resolve or `git merge --abort`. After a clean merge from another checkout, the command offers to remove that worktree. A current worktree cannot remove itself, so reverse merge tells you to switch to the primary checkout before removal.
+`/worktree merge <path>` merges that worktree's commits (its branch, or its detached HEAD) into the current checkout. When run without a path from a secondary worktree, `/worktree merge` reverses the direction: it merges the current worktree into the repository's primary checkout. The source must be committed. If the destination has tracked or untracked changes, the command offers to stash them, performs the merge, and restores them with their staged state afterward. It previews commits before confirming, and on merge conflicts leaves the merge in progress with the automatic stash preserved for recovery. After a clean merge from another checkout, the command offers to remove that worktree. A current worktree cannot remove itself, so reverse merge tells you to switch to the primary checkout before removal.
 
 Create a branch inside the worktree when the work is ready to keep:
 

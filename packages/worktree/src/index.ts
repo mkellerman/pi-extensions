@@ -249,7 +249,7 @@ async function mergeWorktree(pi: ExtensionAPI, ctx: ExtensionCommandContext, req
 
   if (source.path === destination) throw new Error("Cannot merge a checkout into itself");
   if (await isDirty(pi, source.path)) throw new Error("Commit the work inside the worktree first");
-  if (await isDirty(pi, destination)) throw new Error("Commit or stash changes in the destination checkout first");
+  const destinationDirty = await isDirty(pi, destination);
   const ref = source.branch ?? source.head;
   if (!ref) throw new Error("Could not determine what to merge");
 
@@ -268,13 +268,43 @@ async function mergeWorktree(pi: ExtensionAPI, ctx: ExtensionCommandContext, req
   );
   if (!confirmed) return;
 
+  let stashedDestination = false;
+  if (destinationDirty) {
+    const stashConfirmed = await ctx.ui.confirm(
+      "Stash destination changes before merging?",
+      `${destination} has uncommitted changes. They will be restored after a successful merge.`,
+    );
+    if (!stashConfirmed) return;
+    const stashed = await git(pi, destination, [
+      "stash",
+      "push",
+      "--include-untracked",
+      "--message",
+      "pi-worktree automatic merge stash",
+    ]);
+    if (stashed.code !== 0) throw new Error(stashed.stderr.trim() || "Could not stash destination changes");
+    stashedDestination = true;
+  }
+
   const merged = await git(pi, destination, ["merge", ref], 60_000);
   if (merged.code !== 0) {
+    const stashNote = stashedDestination ? " Destination changes remain saved in stash@{0}." : "";
     const status = await git(pi, destination, ["status", "--porcelain"]);
     if (/^(DD|AU|UD|UA|DU|AA|UU) /m.test(status.stdout)) {
-      throw new Error(`Merge stopped on conflicts in ${destination}. Resolve them and run \`git commit\`, or run \`git merge --abort\`.`);
+      throw new Error(
+        `Merge stopped on conflicts in ${destination}. Resolve them and run \`git commit\`, or run \`git merge --abort\`.${stashNote}`,
+      );
     }
-    throw new Error(merged.stderr.trim() || merged.stdout.trim() || "Merge failed");
+    throw new Error(`${merged.stderr.trim() || merged.stdout.trim() || "Merge failed"}${stashNote}`);
+  }
+
+  if (stashedDestination) {
+    const restored = await git(pi, destination, ["stash", "pop", "--index", "stash@{0}"], 60_000);
+    if (restored.code !== 0) {
+      throw new Error(
+        `Merge succeeded, but destination changes could not be fully restored in ${destination}. The stash was kept as stash@{0}; inspect the checkout and resolve any conflicts.`,
+      );
+    }
   }
   ctx.ui.notify(`Merged ${source.branch ?? ref.slice(0, 8)} into ${destination}`, "info");
   if (source.path === currentRoot) {
