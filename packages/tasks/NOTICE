@@ -1,0 +1,5 @@
+This package is derived from @tintinweb/pi-tasks v0.8.0:
+https://github.com/tintinweb/pi-tasks
+
+Original work Copyright (c) 2026 tintinweb and distributed under the MIT License.
+Local modifications provide a tracking-only tool surface so agent execution remains the responsibility of @tintinweb/pi-subagents.
