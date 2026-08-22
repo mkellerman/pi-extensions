@@ -22,6 +22,7 @@ export class McpClient {
 	private nextId = 1;
 	private readonly pending = new Map<number, Pending>();
 	private readonly handlers = new Map<string, Set<NotificationHandler>>();
+	private readonly closeHandlers = new Set<() => void>();
 	private opened = false;
 	private closed = false;
 
@@ -94,6 +95,12 @@ export class McpClient {
 		return () => set.delete(handler);
 	}
 
+	/** Subscribe to connection closure. Returns an unsubscribe function. */
+	onClose(handler: () => void): () => void {
+		this.closeHandlers.add(handler);
+		return () => this.closeHandlers.delete(handler);
+	}
+
 	/** Close the socket and reject any in-flight requests. */
 	close(): void {
 		if (this.closed) return;
@@ -139,5 +146,12 @@ export class McpClient {
 		const reason = err ?? new Error("MCP connection closed");
 		for (const pending of this.pending.values()) pending.reject(reason);
 		this.pending.clear();
+		for (const handler of this.closeHandlers) {
+			try {
+				handler();
+			} catch {
+				// A close observer must not prevent other cleanup observers.
+			}
+		}
 	}
 }

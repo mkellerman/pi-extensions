@@ -25,6 +25,7 @@ import { systemDiscoveryDeps, wsSocketFactory } from "./system.js";
 import type { Diagnostic, DiscoveryDeps, SocketFactory } from "./types.js";
 
 const STATUS_KEY = "ide";
+const EDITOR_TOOLS = ["ide_diagnostics", "ide_execute"] as const;
 
 function textResult(text: string) {
 	return { content: [{ type: "text" as const, text }], details: undefined };
@@ -55,6 +56,10 @@ export default function (
 	let tracker: DiagnosticsTracker | undefined;
 	const unsubscribes: Array<() => void> = [];
 
+	function setEditorToolsActive(active: boolean): void {
+		const current = pi.getActiveTools().filter((name) => !EDITOR_TOOLS.includes(name as (typeof EDITOR_TOOLS)[number]));
+		pi.setActiveTools(active ? [...current, ...EDITOR_TOOLS] : current);
+	}
 	function teardown(): void {
 		for (const off of unsubscribes.splice(0)) off();
 		if (connection) {
@@ -63,12 +68,23 @@ export default function (
 		}
 		connection = undefined;
 		tracker = undefined;
+		setEditorToolsActive(false);
 	}
 
 	function wireNotifications(ctx: ExtensionContext): void {
 		if (!connection) return;
 		const { client } = connection;
 
+		unsubscribes.push(
+			client.onClose(() => {
+				if (connection?.client !== client) return;
+				for (const off of unsubscribes.splice(0)) off();
+				connection = undefined;
+				tracker = undefined;
+				setEditorToolsActive(false);
+				ctx.ui.setStatus(STATUS_KEY, undefined);
+			}),
+		);
 		unsubscribes.push(
 			client.onNotification(NOTIFY_SELECTION, (params) => {
 				const sel = normalizeSelection(params);
@@ -88,7 +104,10 @@ export default function (
 	}
 
 	async function ensureConnected(ctx: ExtensionContext, announce: boolean): Promise<string | undefined> {
-		if (connection?.client.isConnected) return connection.endpoint.name;
+		if (connection?.client.isConnected) {
+			setEditorToolsActive(true);
+			return connection.endpoint.name;
+		}
 		teardown();
 		try {
 			connection = await connect(discovery, socketFactory, pid);
@@ -98,6 +117,7 @@ export default function (
 		}
 		if (!connection) return announce ? "No editor was found for this workspace." : undefined;
 		tracker = new DiagnosticsTracker(connection.client);
+		setEditorToolsActive(true);
 		wireNotifications(ctx);
 		ctx.ui.setStatus(STATUS_KEY, `${connection.endpoint.name} connected`);
 		return connection.endpoint.name;
@@ -205,4 +225,6 @@ export default function (
 			else if (connection) ctx.ui.notify(`Connected to ${connection.endpoint.name}`, "info");
 		},
 	});
+
+	setEditorToolsActive(false);
 }

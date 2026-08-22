@@ -5,6 +5,7 @@ import type { DiscoveryDeps, RpcMessage, RpcSocket, SocketFactory } from "../src
 /** A socket that opens itself and answers initialize + configurable tool calls. */
 class AutoSocket implements RpcSocket {
 	private messageCb?: (data: string) => void;
+	private closeCb?: () => void;
 	toolContent: unknown = [{ type: "text", text: "ok" }];
 	diagnostics: RpcMessage["result"] = { content: [] };
 
@@ -26,8 +27,13 @@ class AutoSocket implements RpcSocket {
 	onMessage(cb: (data: string) => void): void {
 		this.messageCb = cb;
 	}
-	onClose(): void {}
+	onClose(cb: () => void): void {
+		this.closeCb = cb;
+	}
 	onError(): void {}
+	fireClose(): void {
+		this.closeCb?.();
+	}
 	push(msg: RpcMessage): void {
 		this.messageCb?.(JSON.stringify(msg));
 	}
@@ -56,12 +62,14 @@ interface Harness {
 	commands: Map<string, any>;
 	ctx: any;
 	socket: AutoSocket;
+	activeTools(): string[];
 }
 
 function makeHarness(): Harness {
 	const handlers = new Map<string, any>();
 	const tools = new Map<string, any>();
 	const commands = new Map<string, any>();
+	let activeTools: string[] = [];
 	const socket = new AutoSocket();
 	const factory: SocketFactory = () => socket;
 	const status = new Map<string, string | undefined>();
@@ -85,11 +93,18 @@ function makeHarness(): Harness {
 	};
 	const pi = {
 		on: (event: string, handler: any) => handlers.set(event, handler),
-		registerTool: (t: any) => tools.set(t.name, t),
+		registerTool: (t: any) => {
+			tools.set(t.name, t);
+			activeTools = [...new Set([...activeTools, t.name])];
+		},
+		getActiveTools: () => [...activeTools],
+		setActiveTools: (names: string[]) => {
+			activeTools = [...names];
+		},
 		registerCommand: (n: string, o: any) => commands.set(n, o),
 	};
 	extension(pi as any, { discovery: fakeDiscovery(), socketFactory: factory, pid: 4242 });
-	return { handlers, tools, commands, ctx, socket };
+	return { handlers, tools, commands, ctx, socket, activeTools: () => [...activeTools] };
 }
 
 describe("pi-ide extension", () => {
@@ -97,6 +112,8 @@ describe("pi-ide extension", () => {
 		const h = makeHarness();
 		expect([...h.tools.keys()]).toEqual(expect.arrayContaining(["ide_diagnostics", "ide_execute", "ide_workspace", "ide_git", "ide_project", "ide_lsp", "ide_vscode"]));
 		expect(h.commands.has("ide")).toBe(true);
+		expect(h.activeTools()).not.toContain("ide_diagnostics");
+		expect(h.activeTools()).not.toContain("ide_execute");
 	});
 
 	it("connects on session_start and answers ide_diagnostics", async () => {
@@ -105,10 +122,22 @@ describe("pi-ide extension", () => {
 			content: [{ type: "text", text: JSON.stringify({ uri: "file:///repo/a.ts", diagnostics: [{ message: "boom", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } } }] }) }],
 		};
 		await h.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, h.ctx);
+		expect(h.activeTools()).toEqual(expect.arrayContaining(["ide_diagnostics", "ide_execute"]));
 
 		const tool = h.tools.get("ide_diagnostics");
 		const result = await tool.execute("id", { path: "/repo/a.ts" }, undefined, undefined, h.ctx);
 		expect(result.content[0].text).toContain("boom");
+	});
+
+	it("deactivates editor tools when the bridge closes", async () => {
+		const h = makeHarness();
+		await h.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, h.ctx);
+
+		h.socket.fireClose();
+
+		expect(h.activeTools()).not.toContain("ide_diagnostics");
+		expect(h.activeTools()).not.toContain("ide_execute");
+		expect(h.ctx._status.get("ide")).toBeUndefined();
 	});
 
 	it("inserts an at-mention into the editor", async () => {
