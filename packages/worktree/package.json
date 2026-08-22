@@ -1,0 +1,25 @@
+{
+  "name": "@mkellerman/pi-worktree",
+  "version": "0.2.0",
+  "description": "Disposable Git worktrees for parallel Pi sessions",
+  "type": "module",
+  "keywords": ["pi-package", "pi-extension", "git", "worktree"],
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "pack:check": "npm pack --dry-run"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "dependencies": {
+    "typebox": "^1.1.34"
+  },
+  "devDependencies": {
+    "vitest": "^4.1.5"
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "files": ["src", "README.md"]
+}

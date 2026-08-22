@@ -1,0 +1,19 @@
+{
+  "name": "@mkellerman/pi-party-mode",
+  "version": "0.1.0",
+  "description": "Open-ended multi-persona discussions for Pi",
+  "type": "module",
+  "keywords": ["pi-package", "pi-extension", "party-mode", "personas"],
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test 'test/*.test.ts'",
+    "pack:check": "npm pack --dry-run"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "files": ["src", "README.md"]
+}
