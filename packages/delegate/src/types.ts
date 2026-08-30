@@ -1,5 +1,6 @@
 import type { AdmissionReceipt } from './admission-receipt.js';
 import type { RunEvent } from './run-events.js';
+import type { SettlementCause } from './settlement.js';
 
 export const MAX_DELEGATE_TASKS = 8;
 export const EVIDENCE_SCHEMA_VERSION = 'delegate.evidence.v1' as const;
@@ -99,6 +100,8 @@ export interface BudgetSnapshot {
   costPercent?: number;
   exhausted?: boolean;
   reason?: string;
+  /** Optional structured settlement cause for budget-related run outcomes. */
+  settlementCause?: SettlementCause;
 }
 
 export interface DuplicateToolCallDiagnosticSnapshot {
@@ -139,6 +142,8 @@ export interface ChildSnapshot {
   diagnostics?: PostRunDiagnosticsSnapshot;
   /** Optional v1 admission/refusal receipt; absent on legacy snapshots. */
   admissionReceipt?: AdmissionReceipt;
+  /** Optional structured terminal cause; absent on legacy snapshots and successful children. */
+  settlementCause?: SettlementCause;
 }
 
 export interface DelegateRunSnapshot {

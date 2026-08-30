@@ -2,16 +2,17 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DynamicBorder, getAgentDir, getSettingsListTheme, keyHint, type ExtensionAPI, type ExtensionContext, type Theme } from '@earendil-works/pi-coding-agent';
 import { Container, Key, type KeyId, type SelectItem, SelectList, type SettingItem, SettingsList, Text, matchesKey, truncateToWidth } from '@earendil-works/pi-tui';
-import { admit } from './admission.js';
+import { admit, AdmissionRefusalError } from './admission.js';
 import { DEFAULT_PARENT_GRANT } from './capabilities.js';
 import { defaultConfigPath, readDelegateConfigFile, resolveDelegateConfig, resolveModelPolicy, writeDelegateConfigFile, type CollapsedViewConfig, type DelegateConfigInput } from './config.js';
 import { buildPostRunDiagnostics, renderPostRunDiagnostics } from './diagnostics.js';
 import { EVIDENCE_LIMITS, normalizeEvidence } from './evidence.js';
-import { queryRunsForBrowser, latestForegroundControlForOwner, selectChildForBrowser, summarizeRunForBrowser } from './browser-query.js';
+import { queryRunsForBrowser, latestForegroundControlForOwner, selectChildForBrowser, summarizeRunForBrowser, type BrowserBudgetCause, type BrowserFailureClass, type BrowserRunFilters } from './browser-query.js';
 import { delegateToolResult as result } from './coordinator.js';
 import { DelegateToolParametersSchema, EvidenceSchema } from './contracts.js';
 import { RunRegistry } from './lifecycle.js';
 import { createDelegateFooterCoordinator } from './footer.js';
+import { abortLineage, partialEvidenceForSettlement, settlementCauseFromFailure, sharedBudgetCauseFromUsage, type SettlementCause } from './settlement.js';
 import { collapsedRunMetrics as renderCollapsedRunMetrics, renderChildren, renderResultBody, sanitizeRenderedChildContent, short } from './render.js';
 import type { BudgetSnapshot, ChildSnapshot, DelegateRunSnapshot, DelegateTask, EvidencePacket, SharedBudgetRequest, UsageSnapshot } from './types.js';
 import { MAX_DELEGATE_TASKS } from './types.js';
@@ -194,12 +195,17 @@ function sharedBudgetExhaustion(run: DelegateRunSnapshot): string | undefined {
   return undefined;
 }
 
-function partialBudgetEvidence(reason: string): EvidencePacket {
+function partialBudgetEvidence(reason: string, cause?: SettlementCause, children: readonly ChildSnapshot[] = []): EvidencePacket {
+  if (cause) return partialEvidenceForSettlement(cause, abortLineage(children, cause).affectedChildren, abortLineage(children, cause).validPartialEvidence);
   const packet = normalizeEvidence(undefined, reason);
   packet.status = 'partial';
   packet.summary = reason;
   packet.unresolved = [reason, 'Shared fan-out budget was exhausted; queued children were not admitted and active children were aborted into partial evidence.'];
   return packet;
+}
+
+function appendRunEvent(run: DelegateRunSnapshot, input: Parameters<RunRegistry['appendEvent']>[1]): void {
+  registry.appendEvent(run, input);
 }
 
 function reconcileRuntimeRecords(run: DelegateRunSnapshot): boolean {
@@ -496,26 +502,52 @@ async function startRun(
     label: task.label,
     status: 'queued',
     grant: task.grant,
+    admissionReceipt: task.admissionReceipt,
   }));
   const ownerSession = ctx.sessionManager.getSessionFile();
   const run = registry.create(admission.intent, admission.execution, children, ownerSession, normalizeSharedBudget(sharedBudget ?? { maxTotalTokens: delegateConfig.maxTotalTokens, maxTotalCostUsd: delegateConfig.maxTotalCostUsd }));
+  appendRunEvent(run, {
+    at: admission.admissionReceipt.at,
+    type: 'admission.accepted',
+    actor: 'parent',
+    message: 'Delegation admission accepted.',
+    data: { receiptId: admission.admissionReceipt.receiptId, childCount: children.length, changes: admission.admissionReceipt.changes.length },
+  });
+  for (const child of children) appendRunEvent(run, {
+    type: 'queue.entered',
+    actor: 'parent',
+    childId: child.childId,
+    data: { taskId: child.taskId, receiptId: child.admissionReceipt?.receiptId },
+  });
   let sharedBudgetReason: string | undefined;
+  let sharedBudgetCause: SettlementCause | undefined;
   const emit = () => {
     update?.(publicSnapshot(run));
     publishDelegateState(run.ownerSession);
   };
-  const exhaustSharedBudget = (reason: string) => {
+  const exhaustSharedBudget = (reason: string, cause?: SettlementCause) => {
     if (sharedBudgetReason !== undefined) return;
     sharedBudgetReason = reason;
+    sharedBudgetCause = cause;
+    const lineage = cause ? abortLineage(children, cause) : undefined;
     if (run.budget) {
       run.budget.exhausted = true;
       run.budget.reason = reason;
+      if (cause) run.budget.settlementCause = cause;
     }
+    appendRunEvent(run, {
+      type: 'budget.exhausted',
+      actor: 'runtime',
+      reasonCode: cause?.reasonCode ?? 'delegate.budget.shared_exhausted',
+      message: reason,
+      data: { affectedChildren: lineage?.affectedChildren.map((child) => child.childId) ?? children.filter((child) => child.status === 'queued' || child.status === 'running').map((child) => child.childId), cause },
+    });
     for (const child of children) {
       if (child.status !== 'queued' && child.status !== 'running') continue;
       child.status = 'partial';
       child.error = reason;
-      child.evidence = partialBudgetEvidence(reason);
+      if (cause) child.settlementCause = cause;
+      child.evidence = lineage?.partialEvidence ?? partialBudgetEvidence(reason, cause, children);
       controllers.get(child.childId)?.controller.abort();
     }
     refreshRunUsage(run);
@@ -525,7 +557,8 @@ async function startRun(
   const checkSharedBudget = () => {
     refreshRunUsage(run);
     const reason = sharedBudgetExhaustion(run);
-    if (reason) exhaustSharedBudget(reason);
+    const cause = sharedBudgetCauseFromUsage({ usage: run.usage, maxTotalTokens: run.budget?.maxTotalTokens, maxTotalCostUsd: run.budget?.maxTotalCostUsd, reason, accountedTokens: run.usage ? aggregateAccountingTokens(run.usage) : undefined });
+    if (reason) exhaustSharedBudget(reason, cause);
   };
   emit();
 
@@ -542,6 +575,31 @@ async function startRun(
         foregroundSignalCleanups.push(() => signal.removeEventListener('abort', abort));
       }
     }
+    const emittedThresholds = new Set<string>();
+    const maybeEmitChildThresholds = () => {
+      const usage = child.usage;
+      const thresholds = task.softBudgetThresholds ?? delegateConfig.softBudgetThresholds;
+      if (!usage || !thresholds?.length) return;
+      const tokenUsed = task.tokenAccounting === 'input-output' || (task.tokenAccounting === undefined && delegateConfig.tokenAccounting === 'input-output')
+        ? usage.inputTokens + usage.outputTokens
+        : task.tokenAccounting === 'uncached' || (task.tokenAccounting === undefined && delegateConfig.tokenAccounting === 'uncached')
+          ? Math.max(0, usage.inputTokens - (usage.cacheReadTokens ?? 0)) + usage.outputTokens + (usage.cacheWriteTokens ?? 0)
+          : usage.totalTokens;
+      const tokenRatio = task.grant.maxTokens > 0 ? tokenUsed / task.grant.maxTokens : 0;
+      const costRatio = task.grant.maxCostUsd > 0 && typeof usage.cost === 'number' ? usage.cost / task.grant.maxCostUsd : 0;
+      for (const raw of thresholds) {
+        const threshold = raw > 1 ? raw / 100 : raw;
+        if (!Number.isFinite(threshold) || threshold <= 0) continue;
+        if (tokenRatio >= threshold && !emittedThresholds.has(`token:${threshold}`)) {
+          emittedThresholds.add(`token:${threshold}`);
+          appendRunEvent(run, { type: 'budget.threshold', actor: 'runtime', childId: child.childId, reasonCode: 'delegate.budget.child_exhausted', message: `Child token budget crossed ${(threshold * 100).toFixed(0)}%.`, data: { kind: 'tokens', threshold, used: tokenUsed, budget: task.grant.maxTokens } });
+        }
+        if (costRatio >= threshold && !emittedThresholds.has(`cost:${threshold}`)) {
+          emittedThresholds.add(`cost:${threshold}`);
+          appendRunEvent(run, { type: 'budget.threshold', actor: 'runtime', childId: child.childId, reasonCode: 'delegate.budget.child_exhausted', message: `Child cost budget crossed ${(threshold * 100).toFixed(0)}%.`, data: { kind: 'cost', threshold, used: usage.cost, budget: task.grant.maxCostUsd } });
+        }
+      }
+    };
     const spawned = runtime.spawnDetached({
       prompt: task.task,
       agent: task.label,
@@ -566,9 +624,11 @@ async function startRun(
         child.toolCalls = telemetry.toolCalls;
         child.lastActivityAt = telemetry.lastActivity;
         child.usage = normalizeUsage(telemetry.usage);
+        maybeEmitChildThresholds();
       },
       onUsage: (usage) => {
         child.usage = normalizeUsage(usage);
+        maybeEmitChildThresholds();
         checkSharedBudget();
         registry.touch(run);
         emit();
@@ -577,6 +637,12 @@ async function startRun(
       parentSession: ownerSession,
     });
     child.runtimeRunId = spawned.runId;
+    appendRunEvent(run, {
+      type: 'child.started',
+      actor: 'runtime',
+      childId: child.childId,
+      data: { runtimeRunId: spawned.runId, taskId: child.taskId, worktree: task.grant.worktree },
+    });
     registry.touch(run);
     emit();
     return spawned.done.then((spawnResult) => {
