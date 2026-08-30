@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import type { AdmissionChangeInput } from './admission-receipt.js';
 import type { CapabilityGrant, CapabilityRequest, MutationMode } from './types.js';
 
 const MUTATING_TOOLS = new Set(['edit', 'write']);
@@ -106,6 +107,44 @@ export function narrowCapabilities(parent: CapabilityGrant, requested: Capabilit
   if (readRoots !== undefined) grant.readRoots = readRoots;
   if (searchRoots !== undefined) grant.searchRoots = searchRoots;
   return grant;
+}
+
+function sameArray(left: string[] | undefined, right: string[] | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function pushRootChange(changes: AdmissionChangeInput[], field: 'allowedPaths' | 'readRoots' | 'searchRoots', requested: string[] | undefined, admitted: string[] | undefined): void {
+  if (sameArray(requested, admitted)) return;
+  changes.push({
+    field: `capabilities.${field}`,
+    reasonCode: 'delegate.capability.paths_narrowed',
+    requested,
+    admitted,
+  });
+}
+
+export function capabilityChanges(requested: CapabilityGrant, admitted: CapabilityGrant): AdmissionChangeInput[] {
+  const changes: AdmissionChangeInput[] = [];
+  if (requested.mutation !== admitted.mutation) {
+    changes.push({ field: 'capabilities.mutation', reasonCode: 'delegate.capability.mutation_narrowed', requested: requested.mutation, admitted: admitted.mutation });
+  }
+  if (!sameArray(requested.tools, admitted.tools) || requested.refusedTools.length > 0) {
+    changes.push({ field: 'capabilities.tools', reasonCode: 'delegate.capability.tools_narrowed', requested: requested.tools, admitted: admitted.tools, message: requested.refusedTools.length > 0 ? `refused tools: ${requested.refusedTools.join(', ')}` : undefined });
+  }
+  if (requested.timeoutMs !== admitted.timeoutMs) {
+    changes.push({ field: 'capabilities.timeoutMs', reasonCode: 'delegate.capability.timeout_narrowed', requested: requested.timeoutMs, admitted: admitted.timeoutMs });
+  }
+  if (requested.maxTokens !== admitted.maxTokens) {
+    changes.push({ field: 'capabilities.maxTokens', reasonCode: 'delegate.capability.tokens_narrowed', requested: requested.maxTokens, admitted: admitted.maxTokens });
+  }
+  if (requested.maxCostUsd !== admitted.maxCostUsd) {
+    changes.push({ field: 'capabilities.maxCostUsd', reasonCode: 'delegate.capability.cost_narrowed', requested: requested.maxCostUsd, admitted: admitted.maxCostUsd });
+  }
+  pushRootChange(changes, 'allowedPaths', requested.allowedPaths, admitted.allowedPaths);
+  pushRootChange(changes, 'readRoots', requested.readRoots, admitted.readRoots);
+  pushRootChange(changes, 'searchRoots', requested.searchRoots, admitted.searchRoots);
+  return changes;
 }
 
 export function isMonotonicGrant(parent: CapabilityGrant, child: CapabilityGrant): boolean {
