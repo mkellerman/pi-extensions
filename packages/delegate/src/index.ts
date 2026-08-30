@@ -244,13 +244,19 @@ function publicSnapshot(run: DelegateRunSnapshot): DelegateRunSnapshot {
   return JSON.parse(JSON.stringify(run)) as DelegateRunSnapshot;
 }
 
-function attachPatch(packet: EvidencePacket, runtimeRunId: string): void {
+function attachPatch(packet: EvidencePacket, runtimeRunId: string): { status: 'attached' | 'missing' | 'none'; patchPath?: string; changedFiles?: number } {
   const record = runtime.listRuns().find((candidate) => candidate.runId === runtimeRunId);
   const artifact = readRunArtifacts(ARTIFACTS_ROOT).find((candidate) => candidate.runId === runtimeRunId);
   const patchPath = record?.worktree?.patchPath ?? artifact?.worktree?.patchPath;
-  if (patchPath && fs.existsSync(patchPath) && !packet.artifacts.some((artifact) => artifact.path === patchPath)) {
-    packet.artifacts.push({ kind: 'patch', path: patchPath, description: 'Isolated worktree handoff patch' });
+  const changedFiles = record?.worktree?.changedFiles ?? artifact?.worktree?.changedFiles;
+  if (!patchPath) return { status: 'none', changedFiles };
+  if (fs.existsSync(patchPath)) {
+    if (!packet.artifacts.some((artifact) => artifact.path === patchPath)) {
+      packet.artifacts.push({ kind: 'patch', path: patchPath, description: 'Isolated worktree handoff patch' });
+    }
+    return { status: 'attached', patchPath, changedFiles };
   }
+  return { status: 'missing', patchPath, changedFiles };
 }
 
 function attachDiagnostics(child: ChildSnapshot, task: ReturnType<typeof admit>['tasks'][number], cwd: string): void {
@@ -366,6 +372,40 @@ async function showSettingsPanel(ctx: ExtensionContext): Promise<void> {
 
 function runSummary(run: DelegateRunSnapshot): string {
   return summarizeRunForBrowser(run, { metrics: collapsedRunMetrics(run) });
+}
+
+const BROWSER_STATUS_FILTERS = [undefined, 'running', 'completed', 'partial', 'failed', 'cancelled', 'blocked'] as const;
+const BROWSER_FAILURE_FILTERS = [undefined, 'timeout', 'child-budget', 'shared-budget', 'evidence', 'cancellation', 'handoff', 'unknown'] as const;
+const BROWSER_BUDGET_FILTERS = [undefined, 'child-token', 'child-cost', 'shared-token', 'shared-cost', 'unknown'] as const;
+
+type BrowserFilterState = {
+  statusIndex: number;
+  failureIndex: number;
+  budgetIndex: number;
+};
+
+function browserFiltersFromState(state: BrowserFilterState): BrowserRunFilters {
+  const filters: BrowserRunFilters = {};
+  const status = BROWSER_STATUS_FILTERS[state.statusIndex];
+  const failureClass = BROWSER_FAILURE_FILTERS[state.failureIndex];
+  const budgetCause = BROWSER_BUDGET_FILTERS[state.budgetIndex];
+  if (status) filters.status = status;
+  if (failureClass) filters.failureClass = failureClass;
+  if (budgetCause) filters.budgetCause = budgetCause;
+  return filters;
+}
+
+function cycleBrowserFilter(state: BrowserFilterState, key: keyof BrowserFilterState): void {
+  const size = key === 'statusIndex' ? BROWSER_STATUS_FILTERS.length : key === 'failureIndex' ? BROWSER_FAILURE_FILTERS.length : BROWSER_BUDGET_FILTERS.length;
+  state[key] = (state[key] + 1) % size;
+}
+
+function browserFilterLabel(state: BrowserFilterState): string {
+  return [
+    `status=${BROWSER_STATUS_FILTERS[state.statusIndex] ?? 'all'}`,
+    `failure=${BROWSER_FAILURE_FILTERS[state.failureIndex] ?? 'all'}`,
+    `budget=${BROWSER_BUDGET_FILTERS[state.budgetIndex] ?? 'all'}`,
+  ].join(' • ');
 }
 
 function runtimeTranscriptLines(runtimeRunId: string | undefined): string[] {

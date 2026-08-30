@@ -160,7 +160,7 @@ export function settlementCauseFromFailure(input: SettlementFailureInput): Settl
   if (/^Timed out\b/i.test(message ?? '')) return childTimeoutCause(message);
   if (/^Token budget\b/i.test(message ?? '')) return childTokenBudgetCause(message);
   if (/^Cost budget\b/i.test(message ?? '')) return childCostBudgetCause(message);
-  if (input.kind === 'aborted' || /aborted by caller|cancelled by caller|caller cancelled/i.test(message ?? '')) return callerCancellationCause(message);
+  if (input.kind === 'aborted' || /aborted by caller|cancelled by caller|caller cancelled|cancellation requested/i.test(message ?? '')) return callerCancellationCause(message);
   return infrastructureFailureCause(message);
 }
 
