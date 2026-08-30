@@ -2,24 +2,28 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DynamicBorder, getAgentDir, getSettingsListTheme, keyHint, type ExtensionAPI, type ExtensionContext, type Theme } from '@earendil-works/pi-coding-agent';
 import { Container, Key, type KeyId, type SelectItem, SelectList, type SettingItem, SettingsList, Text, matchesKey, truncateToWidth } from '@earendil-works/pi-tui';
-import { Type } from 'typebox';
 import { admit } from './admission.js';
 import { DEFAULT_PARENT_GRANT } from './capabilities.js';
 import { defaultConfigPath, readDelegateConfigFile, resolveDelegateConfig, resolveModelPolicy, writeDelegateConfigFile, type CollapsedViewConfig, type DelegateConfigInput } from './config.js';
 import { buildPostRunDiagnostics, renderPostRunDiagnostics } from './diagnostics.js';
 import { EVIDENCE_LIMITS, normalizeEvidence } from './evidence.js';
+import { queryRunsForBrowser, latestForegroundControlForOwner, selectChildForBrowser, summarizeRunForBrowser } from './browser-query.js';
+import { delegateToolResult as result } from './coordinator.js';
+import { DelegateToolParametersSchema, EvidenceSchema } from './contracts.js';
 import { RunRegistry } from './lifecycle.js';
 import { createDelegateFooterCoordinator } from './footer.js';
-import { filterRunsForOwner } from './ownership.js';
 import { collapsedRunMetrics as renderCollapsedRunMetrics, renderChildren, renderResultBody, sanitizeRenderedChildContent, short } from './render.js';
 import type { BudgetSnapshot, ChildSnapshot, DelegateRunSnapshot, DelegateTask, EvidencePacket, SharedBudgetRequest, UsageSnapshot } from './types.js';
-import { EVIDENCE_SCHEMA_VERSION, MAX_DELEGATE_TASKS } from './types.js';
+import { MAX_DELEGATE_TASKS } from './types.js';
 import { createSubagentRuntime, readRunArtifacts, sweepRunArtifactsOnce } from './runtime/subagents.js';
 
 export * from './admission.js';
 export * from './capabilities.js';
 export * from './diagnostics.js';
+export * from './browser-query.js';
 export * from './config.js';
+export * from './contracts.js';
+export * from './coordinator.js';
 export * from './evidence.js';
 export * from './footer.js';
 export * from './lifecycle.js';
@@ -61,55 +65,6 @@ function reloadDelegateConfig(): void {
 
 export function collapsedRunMetrics(run: DelegateRunSnapshot, visible: CollapsedViewConfig = delegateConfig.collapsedView): string[] {
   return renderCollapsedRunMetrics(run, visible);
-}
-
-const EvidenceSchema = Type.Object({
-  schemaVersion: Type.Literal(EVIDENCE_SCHEMA_VERSION),
-  status: Type.Union([Type.Literal('complete'), Type.Literal('partial'), Type.Literal('blocked'), Type.Literal('failed')]),
-  summary: Type.String({ maxLength: EVIDENCE_LIMITS.summaryChars }),
-  claims: Type.Array(Type.Object({ claim: Type.String({ maxLength: EVIDENCE_LIMITS.claimChars }), confidence: Type.Number({ minimum: 0, maximum: 1 }), citations: Type.Array(Type.String({ maxLength: EVIDENCE_LIMITS.citationChars }), { maxItems: EVIDENCE_LIMITS.citationsPerClaim }) }), { maxItems: EVIDENCE_LIMITS.claims }),
-  artifacts: Type.Array(Type.Object({
-    kind: Type.Union([Type.Literal('file'), Type.Literal('patch'), Type.Literal('test'), Type.Literal('log'), Type.Literal('reference')]),
-    path: Type.String({ maxLength: EVIDENCE_LIMITS.artifactPathChars }),
-    description: Type.Optional(Type.String({ maxLength: EVIDENCE_LIMITS.artifactDescriptionChars })),
-  }), { maxItems: EVIDENCE_LIMITS.artifacts }),
-  commands: Type.Array(Type.String({ maxLength: EVIDENCE_LIMITS.commandChars }), { maxItems: EVIDENCE_LIMITS.commands }),
-  unresolved: Type.Array(Type.String({ maxLength: EVIDENCE_LIMITS.unresolvedChars }), { maxItems: EVIDENCE_LIMITS.unresolved }),
-});
-
-const SharedBudgetSchema = Type.Object({
-  maxTotalTokens: Type.Optional(Type.Number({ description: 'Optional shared aggregate token budget for this fan-out run' })),
-  maxTotalCostUsd: Type.Optional(Type.Number({ description: 'Optional shared aggregate cost budget in USD for this fan-out run' })),
-});
-
-const TaskSchema = Type.Object({
-  id: Type.Optional(Type.String({ description: 'Stable task id within this delegation run' })),
-  task: Type.String({ description: 'Full, self-contained child task' }),
-  label: Type.Optional(Type.String({ description: 'Readable child label' })),
-  rationale: Type.Optional(Type.String({ description: 'Why separate context or parallel execution helps' })),
-  model: Type.Optional(Type.String({ description: 'Optional exact provider/model selector; overrides modelPolicy' })),
-  modelPolicy: Type.Optional(Type.Union([Type.Literal('inherit'), Type.Literal('economy'), Type.Literal('balanced'), Type.Literal('highest-capability')], { description: 'Optional user-configured model policy; policies never hard-code model names' })),
-  tokenAccounting: Type.Optional(Type.Union([Type.Literal('provider-total'), Type.Literal('uncached'), Type.Literal('input-output')])),
-  softBudgetThresholds: Type.Optional(Type.Array(Type.Number(), { description: 'Optional soft budget notification ratios or percentages' })),
-  expectedEvidence: Type.Optional(Type.Array(Type.String())),
-  nonGoals: Type.Optional(Type.Array(Type.String())),
-  explicitPaths: Type.Optional(Type.Array(Type.String({ description: 'Exact task paths named structurally; used only for descriptive diagnostics, never inferred from prose' }))),
-  capabilities: Type.Optional(Type.Object({
-    tools: Type.Optional(Type.Array(Type.String(), { description: 'Requested built-in tools; the runtime may narrow these' })),
-    mutation: Type.Optional(Type.Union([
-      Type.Literal('none'), Type.Literal('patch'), Type.Literal('worktree'), Type.Literal('shared'),
-    ], { description: 'none/patch are read-only; worktree isolates writes; shared requires one foreground task' })),
-    timeoutMs: Type.Optional(Type.Number()),
-    maxTokens: Type.Optional(Type.Number({ description: 'Cumulative provider-reported token budget; default 500000, max 2000000' })),
-    maxCostUsd: Type.Optional(Type.Number({ description: 'Cumulative provider-reported cost budget in USD; default 5, max 25' })),
-    readRoots: Type.Optional(Type.Array(Type.String(), { description: 'Optional read roots; undefined means unrestricted' })),
-    searchRoots: Type.Optional(Type.Array(Type.String(), { description: 'Optional delegate_search roots; undefined means unrestricted' })),
-    allowedPaths: Type.Optional(Type.Array(Type.String(), { description: 'Optional roots applying to both read and delegate_search; undefined means unrestricted' })),
-  })),
-});
-
-function result(text: string, details: unknown = {}) {
-  return { content: [{ type: 'text' as const, text }], details };
 }
 
 function childDoctrine(task: ReturnType<typeof admit>['tasks'][number], sharedBudget?: BudgetSnapshot): string {
@@ -404,9 +359,7 @@ async function showSettingsPanel(ctx: ExtensionContext): Promise<void> {
 }
 
 function runSummary(run: DelegateRunSnapshot): string {
-  const done = run.children.filter((child) => child.status !== 'running' && child.status !== 'queued').length;
-  const metrics = collapsedRunMetrics(run);
-  return `${run.status} · ${run.execution} · ${done}/${run.children.length} · ${short(run.intent, 48)}${metrics.length ? ` · ${metrics.join(' · ')}` : ''}`;
+  return summarizeRunForBrowser(run, { metrics: collapsedRunMetrics(run) });
 }
 
 function runtimeTranscriptLines(runtimeRunId: string | undefined): string[] {
@@ -455,7 +408,7 @@ function renderDelegatePanel(lines: string[], width: number, theme: Theme): stri
 
 async function showRunPanel(ctx: ExtensionContext, initial?: DelegateRunSnapshot): Promise<void> {
   const currentSession = ctx.sessionManager.getSessionFile();
-  const visibleRuns = () => filterRunsForOwner(registry.list(), currentSession);
+  const visibleRuns = () => queryRunsForBrowser(registry.list(), currentSession);
   if (ctx.mode !== 'tui') {
     const runs = visibleRuns().slice(0, 10);
     ctx.ui.notify(runs.length ? `Delegate runs: ${runs.map((run) => `${run.runId.slice(0, 8)} ${run.status}`).join(', ')}` : 'No delegate runs.', 'info');
@@ -483,7 +436,7 @@ async function showRunPanel(ctx: ExtensionContext, initial?: DelegateRunSnapshot
       const run = selectedRun ? publicSnapshot(registry.resolve(selectedRun.runId)) : undefined;
       if (!run) return [theme.fg('error', 'Run not found')];
       selectedRun = run;
-      selectedChild = selectedChild ? run.children.find((child) => child.childId === selectedChild!.childId) ?? run.children[0] : run.children[0];
+      selectedChild = selectChildForBrowser(run, selectedChild?.childId);
       const lines = [theme.fg('accent', theme.bold('Delegate Run Viewer (read-only)')), '', `${run.runId} ${runSummary(run)}`, ''];
       for (const child of run.children) {
         const marker = child.childId === selectedChild?.childId ? '> ' : '  ';
@@ -726,8 +679,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
     description: 'Move active delegation to the background',
     handler: async (ctx) => {
       const ownerSession = ctx.sessionManager.getSessionFile();
-      const control = filterRunsForOwner([...foregroundControls.values()].map((entry) => ({ ...entry, ownerSession: entry.ownerSession })), ownerSession)
-        .sort((left, right) => right.createdAt - left.createdAt)[0];
+      const control = latestForegroundControlForOwner([...foregroundControls.values()], ownerSession);
       if (!control) {
         ctx.ui.notify('No active delegation to move to the background.', 'info');
         return;
@@ -788,17 +740,7 @@ export default function delegateExtension(pi: ExtensionAPI) {
       'Use background execution for long-running work; do not poll continuously.',
       'Do not invent turn or tool-call budgets. Control expensive work with timeoutMs, maxTokens, and maxCostUsd.',
     ],
-    parameters: Type.Object({
-      action: Type.Union([Type.Literal('start'), Type.Literal('status'), Type.Literal('result'), Type.Literal('cancel')]),
-      intent: Type.Optional(Type.String({ description: 'Why this delegation run exists; required for start' })),
-      execution: Type.Optional(Type.Union([Type.Literal('foreground'), Type.Literal('background')])),
-      tasks: Type.Optional(Type.Array(TaskSchema, { description: 'Independent child contracts; required for start' })),
-      sharedBudget: Type.Optional(SharedBudgetSchema),
-      maxTotalTokens: Type.Optional(Type.Number({ description: 'Optional shared aggregate token budget for this fan-out run' })),
-      maxTotalCostUsd: Type.Optional(Type.Number({ description: 'Optional shared aggregate cost budget in USD for this fan-out run' })),
-      runId: Type.Optional(Type.String({ description: 'Full run id or unique prefix for status/result/cancel' })),
-      childId: Type.Optional(Type.String({ description: 'Optional child id for cancel' })),
-    }),
+    parameters: DelegateToolParametersSchema,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       try {
         if (params.action === 'start') {
