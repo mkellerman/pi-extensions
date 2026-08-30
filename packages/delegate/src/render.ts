@@ -1,4 +1,6 @@
+import { normalizeAdmissionReceipt, type AdmissionReceipt } from './admission-receipt.js';
 import { sanitizeTerminalField } from './evidence.js';
+import { normalizeRunEvents, type RunEvent } from './run-events.js';
 import type { CollapsedViewConfig } from './config.js';
 import type { ChildSnapshot, DelegateRunSnapshot } from './types.js';
 
@@ -27,6 +29,72 @@ export function sanitizeRenderedChildContent(value: unknown, max = 16_000): stri
     .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
     .slice(0, max);
+}
+
+function renderTime(value: number): string {
+  return Number.isFinite(value) ? new Date(value).toISOString() : 'unknown time';
+}
+
+function renderReceiptChangeValue(value: unknown): string {
+  if (value === undefined) return 'unset';
+  if (typeof value === 'number' || typeof value === 'boolean') return sanitizeRenderedChildContent(value, 80);
+  if (typeof value === 'string') return '[redacted string]';
+  if (Array.isArray(value)) return `[redacted array:${value.length}]`;
+  if (value && typeof value === 'object') return '[redacted object]';
+  return '[redacted]';
+}
+
+export function renderAdmissionReceipt(receiptValue: unknown, theme: RenderTheme = PLAIN_RENDER_THEME): string[] {
+  if (receiptValue === undefined || receiptValue === null) return [theme.fg('dim', 'admission · no receipt recorded')];
+  const receipt: AdmissionReceipt | undefined = normalizeAdmissionReceipt(receiptValue);
+  if (!receipt) return [theme.fg('warning', 'admission · corrupt or unsupported receipt')];
+  const decisionRole = receipt.decision === 'accepted' ? 'success' : 'error';
+  const header = [
+    `admission · ${receipt.decision}`,
+    receipt.taskId ? `task ${sanitizeRenderedChildContent(receipt.taskId, 80)}` : undefined,
+    receipt.execution,
+    renderTime(receipt.at),
+    receipt.reasonDisplay,
+  ].filter(Boolean).join(' · ');
+  const lines = [theme.fg(decisionRole, header)];
+  if (receipt.message) lines.push(theme.fg('dim', `  ${short(sanitizeRenderedChildContent(receipt.message, 500), 120)}`));
+  if (receipt.requested?.taskCount !== undefined || receipt.admitted?.taskCount !== undefined) {
+    lines.push(theme.fg('dim', `  taskCount ${receipt.requested?.taskCount ?? 'unknown'} → ${receipt.admitted?.taskCount ?? 'unknown'}`));
+  }
+  for (const change of receipt.changes.slice(0, 8)) {
+    const field = sanitizeRenderedChildContent(change.field, 80);
+    const before = renderReceiptChangeValue(change.requested);
+    const after = renderReceiptChangeValue(change.admitted);
+    const reason = change.reasonDisplay || change.reasonCode;
+    lines.push(theme.fg('dim', `  ${field}: ${before} → ${after} · ${sanitizeRenderedChildContent(reason, 120)}`));
+    if (change.message) lines.push(theme.fg('dim', `    ${short(sanitizeRenderedChildContent(change.message, 500), 120)}`));
+  }
+  if (receipt.changes.length > 8) lines.push(theme.fg('dim', `  ${receipt.changes.length - 8} more admission changes`));
+  return lines;
+}
+
+export function renderProvenanceTimeline(eventsValue: unknown, theme: RenderTheme = PLAIN_RENDER_THEME): string[] {
+  if (eventsValue === undefined || eventsValue === null) return [theme.fg('dim', 'provenance · no events recorded')];
+  if (!Array.isArray(eventsValue)) return [theme.fg('warning', 'provenance · corrupt event stream')];
+  if (eventsValue.length === 0) return [theme.fg('dim', 'provenance · no events recorded')];
+  const events: RunEvent[] = normalizeRunEvents(eventsValue);
+  const corruptCount = eventsValue.length - events.length;
+  if (events.length === 0) return [theme.fg('warning', 'provenance · no readable events')];
+  const lines = events.slice(-32).map((event) => {
+    const parts = [
+      `#${event.sequence}`,
+      renderTime(event.at),
+      sanitizeRenderedChildContent(event.type, 80),
+      event.actor ? `actor ${sanitizeRenderedChildContent(event.actor, 64)}` : undefined,
+      event.childId ? `child ${sanitizeRenderedChildContent(event.childId, 64)}` : undefined,
+      event.reasonDisplay ? `reason ${sanitizeRenderedChildContent(event.reasonDisplay, 120)}${event.reasonKnown === false ? ' (unknown)' : ''}` : undefined,
+      event.message ? short(sanitizeRenderedChildContent(event.message, 500), 120) : undefined,
+    ].filter(Boolean);
+    return theme.fg(event.reasonKnown === false ? 'warning' : 'dim', `provenance · ${parts.join(' · ')}`);
+  });
+  if (events.length > 32) lines.unshift(theme.fg('dim', `provenance · ${events.length - 32} earlier events omitted`));
+  if (corruptCount > 0) lines.push(theme.fg('warning', `provenance · ${corruptCount} corrupt or unsupported events omitted`));
+  return lines;
 }
 
 export function compactNumber(value: number): string {
