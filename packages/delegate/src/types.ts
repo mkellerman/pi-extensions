@@ -1,3 +1,6 @@
+import type { AdmissionReceipt } from './admission-receipt.js';
+import type { RunEvent } from './run-events.js';
+
 export const MAX_DELEGATE_TASKS = 8;
 export const EVIDENCE_SCHEMA_VERSION = 'delegate.evidence.v1' as const;
 
@@ -134,6 +137,8 @@ export interface ChildSnapshot {
   toolCalls?: number;
   lastActivityAt?: number;
   diagnostics?: PostRunDiagnosticsSnapshot;
+  /** Optional v1 admission/refusal receipt; absent on legacy snapshots. */
+  admissionReceipt?: AdmissionReceipt;
 }
 
 export interface DelegateRunSnapshot {
@@ -152,4 +157,6 @@ export interface DelegateRunSnapshot {
   turns?: number;
   toolCalls?: number;
   lastActivityAt?: number;
+  /** Optional bounded append-only v1 event stream; absent on legacy snapshots. */
+  runEvents?: RunEvent[];
 }

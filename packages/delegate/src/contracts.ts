@@ -1,6 +1,8 @@
 import { Type } from 'typebox';
 import { EVIDENCE_LIMITS } from './evidence.js';
 import { EVIDENCE_SCHEMA_VERSION } from './types.js';
+import type { AdmissionReceipt } from './admission-receipt.js';
+import type { RunEvent } from './run-events.js';
 import type { BudgetSnapshot, CapabilityGrant, DelegateRunSnapshot, DelegateTask, EvidenceArtifact, EvidenceClaim } from './types.js';
 
 export const EvidenceSchema = Type.Object({
@@ -65,15 +67,10 @@ export type DelegateToolAction = 'start' | 'status' | 'result' | 'cancel';
 export interface AdmissionMetadataExtension {
   readonly kind: 'admission-metadata';
   readonly values: Record<string, unknown>;
+  readonly receipt?: AdmissionReceipt;
 }
 
-export interface RunEventExtension {
-  readonly kind: 'run-event';
-  readonly version: 'delegate.run-event.pending';
-  readonly type: string;
-  readonly at: number;
-  readonly data?: Record<string, unknown>;
-}
+export type RunEventExtension = RunEvent & { readonly kind?: 'run-event' };
 
 export interface ChildControlActionExtension {
   readonly kind: 'child-control-action';
