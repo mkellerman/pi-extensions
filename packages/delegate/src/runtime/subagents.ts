@@ -44,6 +44,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { Type, type TSchema } from 'typebox';
 import { Value } from 'typebox/value';
+import { sanitizeTerminalString } from '../sanitize.js';
 
 // ── Public types ───────────────────────────────────────────────────────────
 
@@ -280,11 +281,19 @@ export interface RunRecord {
   sessionFile?: string | undefined;
 }
 
+export type RuntimeSteeringCause = 'queued' | 'running' | 'settling' | 'terminal' | 'not-found';
+
+export type RuntimeSteeringResult =
+  | { ok: true; runId: string; cause: 'running'; deliveredAt: number }
+  | { ok: false; runId: string; cause: Exclude<RuntimeSteeringCause, 'running'>; message: string };
+
 export interface SubagentRuntime {
   readonly namespace: string;
   spawn(options: SpawnOptions): Promise<SpawnResult>;
   /** Launch without awaiting; track via listRuns()/artifacts or the returned promise. */
   spawnDetached(options: SpawnOptions): { runId: string; done: Promise<SpawnResult> };
+  /** Inject a steering message into an already-running child session. Never respawns or changes grants. */
+  steer(runId: string, message: string): Promise<RuntimeSteeringResult>;
   /** Snapshot of recent runs, newest first. */
   listRuns(): RunRecord[];
   /** Currently executing (not queued) spawns. */
@@ -301,6 +310,7 @@ const MAX_RETAINED_RUNS = 200;
 const MAX_ARTIFACT_OUTPUT_CHARS = 64 * 1024;
 const MAX_ARTIFACT_FILES_READ = 500;
 const MAX_TRANSCRIPT_ENTRIES = 20;
+const MAX_RUNTIME_STEERING_MESSAGE_CHARS = 16 * 1024;
 /** Persisted artifacts (and their worktrees) are GC'd after this age. */
 export const ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -805,6 +815,16 @@ export function sweepRunArtifactsOnce(rootDir: string): void {
 // ── Runtime ────────────────────────────────────────────────────────────────
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; details: Record<string, unknown> };
+type RuntimeStage = 'queued' | 'running' | 'settling' | 'terminal';
+type PendingRuntimeSteering = {
+  message: string;
+  resolve: (result: RuntimeSteeringResult) => void;
+};
+type RuntimeControl = {
+  runId: string;
+  stage: RuntimeStage;
+  enqueue?: ((pending: PendingRuntimeSteering) => boolean) | undefined;
+};
 
 function cloneToolResult<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -884,6 +904,7 @@ export function createSubagentRuntime(options: {
   const toolNamespace = namespace.replace(/[^a-zA-Z0-9]/g, '_');
 
   const runs: RunRecord[] = [];
+  const controls = new Map<string, RuntimeControl>();
   let active = 0;
   const waiters: SlotWaiter[] = [];
   let modelRuntimePromise: Promise<ModelRuntime> | undefined;
@@ -953,6 +974,35 @@ export function createSubagentRuntime(options: {
     return spawnDetached(opts).done;
   }
 
+  function terminalStatus(status: RunRecord['status']): boolean {
+    return status === 'completed' || status === 'failed' || status === 'aborted';
+  }
+
+  function notDelivered(runId: string, cause: Exclude<RuntimeSteeringCause, 'running'>, message: string): RuntimeSteeringResult {
+    return { ok: false, runId, cause, message };
+  }
+
+  function steer(runId: string, message: string): Promise<RuntimeSteeringResult> {
+    const safeMessage = sanitizeTerminalString(message, { maxChars: MAX_RUNTIME_STEERING_MESSAGE_CHARS, trim: true });
+    if (!safeMessage) return Promise.resolve(notDelivered(runId, 'settling', 'Steering message is empty.'));
+    const control = controls.get(runId);
+    if (!control) {
+      const record = runs.find((candidate) => candidate.runId === runId);
+      return Promise.resolve(
+        record && terminalStatus(record.status)
+          ? notDelivered(runId, 'terminal', 'Child run is already terminal.')
+          : notDelivered(runId, 'not-found', 'Child run was not found in this runtime.'),
+      );
+    }
+    if (control.stage === 'queued') return Promise.resolve(notDelivered(runId, 'queued', 'Child run is still queued.'));
+    if (control.stage === 'settling') return Promise.resolve(notDelivered(runId, 'settling', 'Child run is settling and no longer accepts steering.'));
+    if (control.stage === 'terminal') return Promise.resolve(notDelivered(runId, 'terminal', 'Child run is already terminal.'));
+    return new Promise<RuntimeSteeringResult>((resolve) => {
+      const accepted = control.enqueue?.({ message: safeMessage, resolve }) ?? false;
+      if (!accepted) resolve(notDelivered(runId, 'settling', 'Child run is no longer accepting steering.'));
+    });
+  }
+
   function spawnDetached(opts: SpawnOptions): { runId: string; done: Promise<SpawnResult> } {
     const runId = randomUUID();
     const startedAt = Date.now();
@@ -986,6 +1036,8 @@ export function createSubagentRuntime(options: {
     if (opts.parentTaskGroupId) record.parentTaskGroupId = opts.parentTaskGroupId;
     if (opts.taskGroupLabel) record.taskGroupLabel = opts.taskGroupLabel;
     recordRun(record);
+    const control: RuntimeControl = { runId, stage: 'queued' };
+    controls.set(runId, control);
 
     const finishEarly = (result: SpawnFailure): SpawnFailure => {
       markFailed(record, result);
@@ -1062,13 +1114,14 @@ export function createSubagentRuntime(options: {
         return finishEarly(fail(runId, 'aborted', admissionAbortReason ?? 'Aborted while waiting for the global spawn slot', startedAt));
       }
       record.status = 'running';
+      control.stage = 'running';
       record.runningAt = Date.now();
       record.queueDurationMs = record.runningAt - (record.queuedAt ?? record.startedAt);
       // Keep this assignment even though it is set at queue time: it documents
       // the live ownership boundary in the persisted artifact.
       record.hostPid = process.pid;
       persist(record);
-      return await runChild(runId, opts, startedAt, record, {
+      return await runChild(runId, opts, startedAt, record, control, {
         signal: admissionAbort.signal,
         getReason: () => admissionAbortReason,
       });
@@ -1086,6 +1139,8 @@ export function createSubagentRuntime(options: {
     } finally {
       if (admissionTimer) clearTimeout(admissionTimer);
       opts.signal?.removeEventListener('abort', onSignalAbort);
+      control.stage = 'terminal';
+      controls.delete(runId);
       if (globalAcquired) releaseGlobal();
       if (acquired) release();
     }
@@ -1096,6 +1151,7 @@ export function createSubagentRuntime(options: {
     opts: SpawnOptions,
     startedAt: number,
     record: RunRecord,
+    control: RuntimeControl,
     admission: { signal: AbortSignal; getReason: () => string | undefined },
   ): Promise<SpawnResult> {
     const finishEarly = (result: SpawnFailure): SpawnFailure => {
@@ -1318,6 +1374,16 @@ export function createSubagentRuntime(options: {
       return finishEarly(postSessionAbort);
     }
 
+    const steeringQueue: PendingRuntimeSteering[] = [];
+    const failPendingSteering = (cause: Exclude<RuntimeSteeringCause, 'running'>, message: string) => {
+      while (steeringQueue.length > 0) steeringQueue.shift()!.resolve(notDelivered(runId, cause, message));
+    };
+    control.enqueue = (pending) => {
+      if (control.stage !== 'running') return false;
+      steeringQueue.push(pending);
+      return true;
+    };
+
     let abortReason: string | undefined;
     const abortOnce = (reason: string) => {
       if (abortReason !== undefined) return;
@@ -1423,14 +1489,37 @@ export function createSubagentRuntime(options: {
     });
 
     let promptError: unknown;
+    let activeSteering: PendingRuntimeSteering | undefined;
+    const promptSteering = async (pending: PendingRuntimeSteering) => {
+      activeSteering = pending;
+      await session.prompt(pending.message);
+      activeSteering = undefined;
+      if (abortReason === undefined) pending.resolve({ ok: true, runId, cause: 'running', deliveredAt: Date.now() });
+      else pending.resolve(notDelivered(runId, 'settling', abortReason));
+    };
     try {
       if (abortReason === undefined) await session.prompt(opts.prompt);
-      while (notificationQueue.length > 0 && abortReason === undefined) {
-        await session.prompt(notificationQueue.shift()!);
+      while (abortReason === undefined) {
+        const notice = notificationQueue.shift();
+        if (notice !== undefined) {
+          await session.prompt(notice);
+          continue;
+        }
+        const steering = steeringQueue.shift();
+        if (steering !== undefined) {
+          await promptSteering(steering);
+          continue;
+        }
+        break;
       }
     } catch (err) {
       promptError = err;
+      activeSteering?.resolve(notDelivered(runId, 'settling', err instanceof Error ? err.message : String(err)));
+      activeSteering = undefined;
     } finally {
+      control.stage = 'settling';
+      control.enqueue = undefined;
+      failPendingSteering('settling', abortReason ?? 'Child run is settling and no longer accepts steering.');
       admission.signal.removeEventListener('abort', onAdmissionAbort);
     }
 
@@ -1573,6 +1662,7 @@ export function createSubagentRuntime(options: {
     namespace,
     spawn,
     spawnDetached,
+    steer,
     listRuns: () => runs.map((r) => ({ ...r })),
     activeCount: () => active,
     setMaxConcurrent: (value: number) => {
