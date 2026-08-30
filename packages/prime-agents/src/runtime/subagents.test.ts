@@ -9,7 +9,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ARTIFACT_RETENTION_MS, sweepRunArtifacts, writeSessionMirror, type RunArtifact } from './subagents.js';
+import { ARTIFACT_RETENTION_MS, MAX_ARTIFACT_RESULTS, readRunArtifacts, sweepRunArtifacts, writeSessionMirror, type RunArtifact } from './subagents.js';
 import { addWorktree, captureHandoff, findRepoRoot, removeWorktree } from './worktree.js';
 
 const tmpdirs: string[] = [];
@@ -123,6 +123,22 @@ describe('sweepRunArtifacts', () => {
   });
 });
 
+describe('readRunArtifacts', () => {
+  it('keeps the newest bounded results regardless of filesystem enumeration order', () => {
+    const root = tmpRoot();
+    for (let i = 0; i < MAX_ARTIFACT_RESULTS + 5; i++) {
+      writeArtifact(root, i % 2 === 0 ? 'z-old-first' : 'a-new-first', {
+        runId: `run-${String(i).padStart(4, '0')}`,
+        startedAt: i,
+      });
+    }
+    const runs = readRunArtifacts(root);
+    expect(runs).toHaveLength(MAX_ARTIFACT_RESULTS);
+    expect(runs[0]?.startedAt).toBe(MAX_ARTIFACT_RESULTS + 4);
+    expect(runs.at(-1)?.startedAt).toBe(5);
+  });
+});
+
 describe('worktree primitives', () => {
   it('rejects worktree ids that could escape the managed root', () => {
     const repo = gitRepo();
@@ -160,6 +176,28 @@ describe('worktree primitives', () => {
 
     removeWorktree(repo, added.path);
     expect(fs.existsSync(added.path)).toBe(false);
+  });
+
+  it('seeds caller dirty and untracked state but excludes it from the child handoff', () => {
+    const repo = gitRepo();
+    fs.writeFileSync(path.join(repo, 'tracked.txt'), 'committed\n');
+    execFileSync('git', ['add', 'tracked.txt'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.email=test@test', '-c', 'user.name=test', 'commit', '-q', '-m', 'tracked'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'tracked.txt'), 'caller dirty\n');
+    fs.writeFileSync(path.join(repo, 'caller-untracked.txt'), 'caller untracked\n');
+
+    const added = addWorktree(repo, 'test-run-dirty');
+    if (!('path' in added)) throw new Error(added.error);
+    expect(fs.readFileSync(path.join(added.path, 'tracked.txt'), 'utf8')).toBe('caller dirty\n');
+    expect(fs.readFileSync(path.join(added.path, 'caller-untracked.txt'), 'utf8')).toBe('caller untracked\n');
+
+    fs.writeFileSync(path.join(added.path, 'child-only.txt'), 'child\n');
+    const handoff = captureHandoff(added.path, path.join(tmpRoot(), 'dirty-handoff.patch'));
+    const patch = fs.readFileSync(handoff.patchPath!, 'utf8');
+    expect(patch).toContain('child-only.txt');
+    expect(patch).not.toContain('tracked.txt');
+    expect(patch).not.toContain('caller-untracked.txt');
+    removeWorktree(repo, added.path);
   });
 
   it('captureHandoff reports no patch when nothing changed', () => {

@@ -62,6 +62,7 @@ import {
 import { Type } from 'typebox';
 import { scopeAgentRuns, scopeFleetRuns, type FleetScope } from './sessions/fleet.js';
 import { scanSessionCatalog, type SessionCatalogRecord } from './sessions/catalog.js';
+import { validateSessionFile } from './sessions/session-path.js';
 import { OutboundPolicy, deriveAddr, readRecord } from './messaging/core.js';
 import { resolveRelayRoot } from './messaging/registry.js';
 import { registerRelay } from './messaging/index.js';
@@ -70,6 +71,7 @@ import { AgentsPanelOverlay } from './ui/agents-panel-ui.js';
 import { AgentsStatusline, type AgentStatusCounts } from './ui/agents-statusline.js';
 import { DEFAULT_MAX_PARALLEL_AGENTS, loadAgentsConfig } from './agents-config.js';
 import { openAgentsSettingsMenu } from './ui/agents-settings-menu.js';
+import { admissionCounts, partitionDispatchTasks } from './runtime/dispatch-policy.js';
 
 const ARTIFACTS_ROOT = path.join(getAgentDir(), 'subagent-runs');
 const PATCHES_STATE_DIR = path.join(getAgentDir(), 'subagent-patches');
@@ -82,7 +84,6 @@ const AGENTS_SHORTCUT = 'alt+a';
 const LEGACY_AGENTS_SHORTCUT = 'ctrl+shift+a';
 const STATUS_INTERVAL = 2000;
 const MAX_TASKS = 8;
-const TREE_MUTATING_TOOLS = new Set(['edit', 'write', 'bash']);
 const MAX_TASK_OUTPUT_CHARS = 4000;
 const MAX_FLEET_LIST = 20;
 const CHILD_EXTENSION_PATH = fileURLToPath(new URL('./runtime/child-extension.ts', import.meta.url));
@@ -177,14 +178,14 @@ function dispatchTaskSchema() {
     model: Type.Optional(Type.String({ description: 'Model spec, e.g. "anthropic/claude-haiku-4-5"' })),
     tools: Type.Optional(
       Type.Array(Type.String(), {
-        description: 'Exact child tool allowlist. Omit to inherit pi built-ins (read, bash, edit, write).',
+        description: 'Exact child tool allowlist. Use ["read"] for read-only work. Omission inherits mutating pi built-ins and therefore requires allowTreeMutation or worktree.',
       }),
     ),
     systemPrompt: Type.Optional(Type.String({ description: 'Appended to the child system prompt' })),
     background: Type.Optional(Type.Boolean({ description: 'Run detached; check results via the fleet tool' })),
     allowTreeMutation: Type.Optional(
       Type.Boolean({
-        description: 'Required for an explicit tools list containing edit/write/bash; such tasks run sequentially after the parallel batch',
+        description: 'Required for foreground shared-tree mutation, including omitted tools that inherit bash/edit/write; such tasks run sequentially after the parallel batch',
       }),
     ),
     worktree: Type.Optional(
@@ -193,16 +194,6 @@ function dispatchTaskSchema() {
       }),
     ),
   });
-}
-
-function wantsTreeMutation(spec: TaskSpec): boolean {
-  // Omitted tools inherit pi's parent built-in policy. The parent policy is
-  // trusted by default; the explicit allowlist path remains guarded because
-  // it is a deliberate request to grant potentially mutating capabilities.
-  // Worktree-isolated tasks never touch the caller's tree, so they need
-  // neither the allowTreeMutation declaration nor serialization.
-  if (spec.worktree || spec.tools === undefined) return false;
-  return spec.tools.some((tool) => TREE_MUTATING_TOOLS.has(tool));
 }
 
 function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | undefined): SpawnOptions {
@@ -1393,24 +1384,12 @@ function openAgentsOverlay(
       ctx.ui.notify('Only completed child sessions can be deleted from this view.', 'warning');
       return;
     }
-    const sessionsRoot = path.resolve(getAgentDir(), 'sessions');
-    const sessionPath = path.resolve(run.sessionFile);
-    const relative = path.relative(sessionsRoot, sessionPath);
-    if (relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) {
-      ctx.ui.notify('Refusing to delete a session outside the Pi session catalog.', 'warning');
+    const validated = validateSessionFile(run.sessionFile, getAgentDir());
+    if (!validated.ok) {
+      ctx.ui.notify(`Refusing to delete an unsafe session: ${validated.error}`, 'warning');
       return;
     }
-    let stat: fs.Stats;
-    try {
-      stat = fs.lstatSync(sessionPath);
-    } catch {
-      ctx.ui.notify('Session file is already gone.', 'info');
-      return;
-    }
-    if (!stat.isFile() || !sessionPath.endsWith('.jsonl')) {
-      ctx.ui.notify('Refusing to delete an unsafe session path.', 'warning');
-      return;
-    }
+    const sessionPath = validated.path;
     const confirmed = await ctx.ui.confirm('Delete completed child session?', sessionPath);
     if (!confirmed) return;
     try {
@@ -1430,8 +1409,13 @@ function openAgentsOverlay(
       ctx.ui.notify('Session switching is only available from an interactive command context.', 'warning');
       return;
     }
+    const validated = validateSessionFile(run.sessionFile, getAgentDir());
+    if (!validated.ok) {
+      ctx.ui.notify(`Refusing to open an unsafe session: ${validated.error}`, 'warning');
+      return;
+    }
     try {
-      const result = await ctx.switchSession(run.sessionFile);
+      const result = await ctx.switchSession(validated.path);
       if (!result.cancelled) closeOverlay?.();
     } catch (error) {
       ctx.ui.notify(error instanceof Error ? error.message : String(error), 'warning');
@@ -1455,8 +1439,13 @@ function openAgentsOverlay(
       return;
     }
     if (run.sessionFile && 'switchSession' in ctx && typeof ctx.switchSession === 'function') {
+      const validated = validateSessionFile(run.sessionFile, getAgentDir());
+      if (!validated.ok) {
+        ctx.ui.notify(`Refusing to message an unsafe session: ${validated.error}`, 'warning');
+        return;
+      }
       try {
-        const result = await ctx.switchSession(run.sessionFile, {
+        const result = await ctx.switchSession(validated.path, {
           withSession: async (next) => {
             await next.sendUserMessage(body);
           },
@@ -1759,10 +1748,10 @@ export function registerSubagents(pi: ExtensionAPI) {
       'replace an explicit agent/fan-out request with Python threads, shell jobs, or direct bash.',
       'Fan out focused child agents in parallel: independent research questions, parallel reviews,',
       'second opinions, or scoped file investigations. Each child runs hermetically (no user',
-      'extensions/skills/context files) and cannot spawn children of its own. Omit tools to',
-      'inherit the parent session’s normal built-in policy; provide tools only for an exact',
-      'custom allowlist. Dispatch remains for independent work, including explicit trivial-task',
-      'concurrency requests. An explicit allowlist containing edit/write/bash requires',
+      'extensions/skills/context files) and cannot spawn children of its own. Use tools: ["read"]',
+      'for read-only work. Omitted tools inherit the parent built-ins including bash/edit/write,',
+      'so omission requires allowTreeMutation: true or worktree: true. Dispatch remains for independent work, including explicit trivial-task',
+      'concurrency requests. Shared-tree mutation requires',
       'allowTreeMutation: true or worktree: true; isolated worktrees stay parallel and hand off',
       'a patch for central integration.',
     ].join(' '),
@@ -1770,9 +1759,9 @@ export function registerSubagents(pi: ExtensionAPI) {
     promptGuidelines: [
       `Use dispatch for every explicit child/worker/subagent/fan-out request (max ${MAX_TASKS});`,
       'the explicit request overrides the fact that an individual task is trivial.',
-      'Omit tools to inherit the parent session’s normal built-in policy (read, bash, edit, write).',
-      'Pass tools only when an exact custom allowlist is needed; child extensions and orchestration tools remain excluded.',
-      'For an explicit allowlist containing edit/write/bash, set allowTreeMutation: true or worktree: true.',
+      'Use tools: ["read"] for read-only children. Omitted tools inherit read/bash/edit/write and are potentially mutating.',
+      'For inherited or explicit bash/edit/write access, set allowTreeMutation: true for one foreground serialized writer or worktree: true for isolation.',
+      'Background shared-tree mutation is refused; use worktree: true for background writers.',
       'Use groups with stable ids and parentId when the user asks for logical top-level tasks with children; groups are orchestrated by this parent call.',
       'Set background: true for long-running tasks; results surface via the fleet tool.',
     ],
@@ -1851,32 +1840,32 @@ export function registerSubagents(pi: ExtensionAPI) {
 
       const lines: string[] = [];
 
-      // Refuse undeclared tree-mutating tasks outright; declared ones serialize after the parallel batch.
-      const runnable: TaskSpec[] = [];
-      const mutating: TaskSpec[] = [];
-      for (const spec of specs) {
-        if (wantsTreeMutation(spec)) {
-          if (spec.allowTreeMutation === true) {
-            mutating.push(spec);
-          } else {
-            const task = progress.get(spec)!;
-            task.status = 'error';
-            task.error = 'refused: an explicit edit/write/bash allowlist requires allowTreeMutation';
-            task.doneAt = Date.now();
-            lines.push(
-              `## ✗ ${task.label} — refused\n\nAn explicit tools list includes edit/write/bash, which may mutate the shared working tree. Resubmit with allowTreeMutation: true (the task will run sequentially, after the parallel batch) or worktree: true.`,
-            );
-          }
+      // Shared-tree mutation is always explicit and foreground-only. Omitted tools inherit
+      // pi defaults (including bash/edit/write), so omission is potentially mutating too.
+      const partitioned = partitionDispatchTasks(specs);
+      const { runnable, mutating } = partitioned;
+      for (const refusal of partitioned.refused) {
+        const task = progress.get(refusal.task)!;
+        task.status = 'error';
+        task.doneAt = Date.now();
+        if (refusal.reason === 'background_shared_mutation') {
+          task.error = 'refused: background shared-tree mutation is unsupported';
+          lines.push(
+            `## ✗ ${task.label} — refused\n\nBackground shared-tree mutation is unsafe because it cannot remain serialized after this tool returns. Resubmit with worktree: true, or remove background and set allowTreeMutation: true.`,
+          );
         } else {
-          runnable.push(spec);
+          task.error = 'refused: inherited or explicit mutating tools require allowTreeMutation or worktree';
+          lines.push(
+            `## ✗ ${task.label} — refused\n\nThis task can mutate the shared working tree. Omitted tools inherit bash/edit/write. Use tools: ["read"] for read-only work, allowTreeMutation: true for one serialized foreground writer, or worktree: true for isolated parallel mutation.`,
+          );
         }
       }
       emit();
       const capacity = details.maxParallel ?? specs.length;
-      const available = Math.max(0, capacity - runtime.activeCount());
-      const admitted = Math.min(specs.length, available);
-      const queued = Math.max(0, specs.length - admitted);
-      lines.push(`Dispatching ${specs.length} task${specs.length === 1 ? '' : 's'} (max ${capacity} concurrent; ${admitted} can start now, ${queued} queued).`);
+      const counts = admissionCounts(runnable.length, mutating.length, runtime.activeCount(), capacity);
+      lines.push(
+        `Dispatching ${counts.accepted} admitted task${counts.accepted === 1 ? '' : 's'} (max ${capacity} concurrent; ${counts.canStartNow} can start now, ${counts.queued} queued; ${partitioned.refused.length} refused).`,
+      );
 
       const background = runnable.filter((s) => s.background);
       const foreground = runnable.filter((s) => !s.background);

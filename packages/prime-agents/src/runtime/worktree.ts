@@ -60,6 +60,40 @@ export function findRepoRoot(cwd: string): string | null {
  * from HEAD. Leftovers from a prior attempt with the same runId are removed
  * first; a failed add is retried once after pruning stale registrations.
  */
+function seedCallerChanges(repoRoot: string, wtPath: string): string | null {
+  const diff = git(['-C', repoRoot, 'diff', '--binary', 'HEAD']);
+  if (!diff.ok) return diff.error;
+  if (diff.stdout) {
+    const patchPath = path.join(path.dirname(wtPath), `${path.basename(wtPath)}.seed.patch`);
+    try {
+      fs.writeFileSync(patchPath, diff.stdout);
+      const applied = git(['-C', wtPath, 'apply', '--whitespace=nowarn', patchPath]);
+      fs.rmSync(patchPath, { force: true });
+      if (!applied.ok) return `failed to seed tracked caller changes: ${applied.error}`;
+    } catch (err) {
+      try { fs.rmSync(patchPath, { force: true }); } catch { /* best-effort */ }
+      return errorMessage(err);
+    }
+  }
+
+  const untracked = git(['-C', repoRoot, 'ls-files', '--others', '--exclude-standard', '-z']);
+  if (!untracked.ok) return untracked.error;
+  for (const relative of untracked.stdout.split('\0').filter(Boolean)) {
+    const source = path.resolve(repoRoot, relative);
+    const target = path.resolve(wtPath, relative);
+    if (!source.startsWith(path.resolve(repoRoot) + path.sep) || !target.startsWith(path.resolve(wtPath) + path.sep)) {
+      return `untracked path escapes repository: ${relative}`;
+    }
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.cpSync(source, target, { recursive: true, dereference: false });
+    } catch (err) {
+      return `failed to seed untracked caller file ${relative}: ${errorMessage(err)}`;
+    }
+  }
+  return null;
+}
+
 export function addWorktree(repoRoot: string, runId: string): { path: string } | { error: string } {
   // runId normally comes from randomUUID(), but this primitive is exported and
   // may be called with untrusted input. A path component here must never turn
@@ -97,7 +131,26 @@ export function addWorktree(repoRoot: string, runId: string): { path: string } |
     git(['-C', repoRoot, 'worktree', 'prune']);
     res = git(['-C', repoRoot, 'worktree', 'add', '--detach', wtPath, 'HEAD']);
   }
-  return res.ok ? { path: wtPath } : { error: res.error };
+  if (!res.ok) return { error: res.error };
+  const seedError = seedCallerChanges(repoRoot, wtPath);
+  if (seedError) {
+    removeWorktree(repoRoot, wtPath);
+    return { error: seedError };
+  }
+  const staged = git(['-C', wtPath, 'add', '-A']);
+  if (!staged.ok) {
+    removeWorktree(repoRoot, wtPath);
+    return { error: `failed to stage caller baseline: ${staged.error}` };
+  }
+  const baseline = git([
+    '-C', wtPath, '-c', 'user.name=pi-prime-agents', '-c', 'user.email=prime-agents@localhost',
+    'commit', '--no-gpg-sign', '--allow-empty', '-m', 'pi-prime-agents caller baseline',
+  ]);
+  if (!baseline.ok) {
+    removeWorktree(repoRoot, wtPath);
+    return { error: `failed to commit caller baseline: ${baseline.error}` };
+  }
+  return { path: wtPath };
 }
 
 /**

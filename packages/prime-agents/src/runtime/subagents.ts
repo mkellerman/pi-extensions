@@ -265,7 +265,7 @@ const DEFAULT_MAX_CONCURRENT = 4;
 const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_RETAINED_RUNS = 200;
 const MAX_ARTIFACT_OUTPUT_CHARS = 64 * 1024;
-const MAX_ARTIFACT_FILES_READ = 500;
+export const MAX_ARTIFACT_RESULTS = 500;
 const MAX_TRANSCRIPT_ENTRIES = 20;
 /** Persisted artifacts (and their worktrees) are GC'd after this age. */
 export const ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -500,7 +500,6 @@ export function readRunArtifacts(rootDir: string): RunArtifact[] {
   } catch {
     return out;
   }
-  let read = 0;
   for (const ns of namespaces) {
     if (!ns.isDirectory()) continue;
     const dir = path.join(rootDir, ns.name);
@@ -511,9 +510,7 @@ export function readRunArtifacts(rootDir: string): RunArtifact[] {
       continue;
     }
     for (const file of files) {
-      if (read >= MAX_ARTIFACT_FILES_READ) return out;
       if (!file.isFile() || !file.name.endsWith('.json')) continue;
-      read++;
       try {
         const parsed = JSON.parse(fs.readFileSync(path.join(dir, file.name), 'utf8'));
         if (
@@ -529,7 +526,7 @@ export function readRunArtifacts(rootDir: string): RunArtifact[] {
       }
     }
   }
-  return out.sort((a, b) => b.startedAt - a.startedAt);
+  return out.sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_ARTIFACT_RESULTS);
 }
 
 /**
