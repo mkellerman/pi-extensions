@@ -1,6 +1,8 @@
 import { normalizeAdmissionReceipt, type AdmissionReceipt } from './admission-receipt.js';
 import { sanitizeTerminalField } from './evidence.js';
 import { normalizeRunEvents, type RunEvent } from './run-events.js';
+import { composeSteeringState, renderSteeringEvent, renderSteeringSummary, steeringComposerSummary } from './steering-ui.js';
+import type { SteeringComposerInput, SteeringComposerState } from './steering-ui.js';
 import type { CollapsedViewConfig } from './config.js';
 import type { ChildSnapshot, DelegateRunSnapshot } from './types.js';
 
@@ -71,6 +73,30 @@ export function renderAdmissionReceipt(receiptValue: unknown, theme: RenderTheme
   }
   if (receipt.changes.length > 8) lines.push(theme.fg('dim', `  ${receipt.changes.length - 8} more admission changes`));
   return lines;
+}
+
+export function renderSteeringComposer(input: SteeringComposerInput | SteeringComposerState, theme: RenderTheme = PLAIN_RENDER_THEME): string[] {
+  const state = 'canSubmit' in input && typeof input.canSubmit === 'boolean'
+    ? input as SteeringComposerState
+    : composeSteeringState(input as SteeringComposerInput);
+  const role = state.canSubmit ? (state.intent === 'narrow' ? 'warning' : 'accent') : 'dim';
+  const line = renderSteeringSummary(steeringComposerSummary(state));
+  return [theme.fg(role, line), ...(state.canSubmit ? [] : [theme.fg('dim', 'steering composer · select one active child and enter a message or narrowing')])];
+}
+
+export function renderSteeringTimeline(eventsValue: unknown, theme: RenderTheme = PLAIN_RENDER_THEME): string[] {
+  if (eventsValue === undefined || eventsValue === null) return [theme.fg('dim', 'steering · no events recorded')];
+  if (!Array.isArray(eventsValue)) return [theme.fg('warning', 'steering · corrupt event stream')];
+  if (eventsValue.length === 0) return [theme.fg('dim', 'steering · no events recorded')];
+  return eventsValue.slice(-32).map((event) => {
+    const rendered = renderSteeringEvent(event);
+    const role = rendered.includes('refused') || rendered.includes('not delivered') ? 'error'
+      : rendered.includes('raced with completion') ? 'warning'
+        : rendered.includes('narrow') ? 'warning'
+          : rendered.includes('delivered') ? 'success'
+            : 'dim';
+    return theme.fg(role, rendered);
+  });
 }
 
 export function renderProvenanceTimeline(eventsValue: unknown, theme: RenderTheme = PLAIN_RENDER_THEME): string[] {
