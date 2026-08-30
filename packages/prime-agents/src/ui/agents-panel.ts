@@ -32,10 +32,15 @@ function searchText(run: RunArtifact): string {
 function childrenByParent(runs: readonly RunArtifact[]): Map<string, RunArtifact[]> {
   const children = new Map<string, RunArtifact[]>();
   const bySession = new Map(runs.filter((run) => run.sessionFile).map((run) => [run.sessionFile!, run]));
+  const byGroup = new Map(runs.filter((run) => run.runKind === 'group' && run.taskGroupId).map((run) => [run.taskGroupId!, run]));
   for (const run of runs) {
-    if (!run.ownerSession) continue;
-    const parent = bySession.get(run.ownerSession);
-    if (!parent) continue;
+    // Group membership takes precedence over the owning pi session so grouped
+    // rows appear once, under their logical group, rather than being duplicated.
+    const parent = run.runKind === 'group'
+      ? (run.parentTaskGroupId ? byGroup.get(run.parentTaskGroupId) : undefined)
+      : (run.taskGroupId ? byGroup.get(run.taskGroupId) : undefined) ??
+        (run.ownerSession ? bySession.get(run.ownerSession) : undefined);
+    if (!parent || parent.runId === run.runId) continue;
     const list = children.get(parent.runId) ?? [];
     list.push(run);
     children.set(parent.runId, list);
@@ -44,8 +49,9 @@ function childrenByParent(runs: readonly RunArtifact[]): Map<string, RunArtifact
 }
 
 function roots(runs: readonly RunArtifact[]): RunArtifact[] {
-  const sessionFiles = new Set(runs.flatMap((run) => (run.sessionFile ? [run.sessionFile] : [])));
-  return runs.filter((run) => !run.ownerSession || !sessionFiles.has(run.ownerSession));
+  const children = childrenByParent(runs);
+  const childIds = new Set([...children.values()].flatMap((list) => list.map((run) => run.runId)));
+  return runs.filter((run) => !childIds.has(run.runId));
 }
 
 export function buildAgentRows(
@@ -58,9 +64,11 @@ export function buildAgentRows(
   const children = childrenByParent(runs);
   const normalizedQuery = query.trim().toLowerCase();
 
-  const descendants = (run: RunArtifact): RunArtifact[] => {
+  const descendants = (run: RunArtifact, seen = new Set<string>()): RunArtifact[] => {
+    if (seen.has(run.runId)) return [];
+    seen.add(run.runId);
     const direct = children.get(run.runId) ?? [];
-    return direct.flatMap((child) => [child, ...descendants(child)]);
+    return direct.flatMap((child) => [child, ...descendants(child, seen)]);
   };
   const matches = (run: RunArtifact): boolean =>
     normalizedQuery.length === 0 || searchText(run).includes(normalizedQuery) || descendants(run).some((child) => searchText(child).includes(normalizedQuery));
@@ -148,7 +156,7 @@ export class AgentsPanelModel {
   toggleExpanded(): boolean {
     const run = this.selectedRun;
     if (!run) return false;
-    const hasChildren = this.runs.some((candidate) => candidate.ownerSession && candidate.ownerSession === run.sessionFile);
+    const hasChildren = childrenByParent(this.runs).has(run.runId);
     if (!hasChildren) return false;
     if (this.expandedIds.has(run.runId)) this.expandedIds.delete(run.runId);
     else this.expandedIds.add(run.runId);

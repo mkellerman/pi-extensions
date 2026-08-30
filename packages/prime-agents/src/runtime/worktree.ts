@@ -18,6 +18,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 const GIT_TIMEOUT_MS = 30_000;
+// spawnSync's default stdout limit is small enough to silently break large
+// handoffs. Keep a generous bound while still protecting the host process.
+const GIT_MAX_BUFFER = 256 * 1024 * 1024;
 
 function agentDir(): string {
   return process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), '.pi', 'agent');
@@ -34,6 +37,7 @@ function git(args: string[], cwd?: string): { ok: true; stdout: string } | { ok:
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_MAX_BUFFER,
     });
     if (res.error) return { ok: false, error: res.error.message };
     if (res.status !== 0) {
@@ -57,8 +61,23 @@ export function findRepoRoot(cwd: string): string | null {
  * first; a failed add is retried once after pruning stale registrations.
  */
 export function addWorktree(repoRoot: string, runId: string): { path: string } | { error: string } {
-  const root = path.join(agentDir(), 'subagent-worktrees');
-  const wtPath = path.join(root, runId);
+  // runId normally comes from randomUUID(), but this primitive is exported and
+  // may be called with untrusted input. A path component here must never turn
+  // into an escape from the managed worktree directory.
+  if (
+    typeof runId !== 'string' ||
+    runId.length === 0 ||
+    runId === '.' ||
+    runId === '..' ||
+    runId !== path.basename(runId) ||
+    runId.includes('\\') ||
+    runId.includes('/')
+  ) {
+    return { error: 'invalid worktree run id' };
+  }
+  const root = path.resolve(path.join(agentDir(), 'subagent-worktrees'));
+  const wtPath = path.resolve(root, runId);
+  if (!wtPath.startsWith(root + path.sep)) return { error: 'worktree path escapes managed root' };
   try {
     fs.mkdirSync(root, { recursive: true });
     if (fs.existsSync(wtPath)) fs.rmSync(wtPath, { recursive: true, force: true });
@@ -109,12 +128,21 @@ export function captureHandoff(
   }
 }
 
+/** True when a path is contained in the managed subagent worktree root. */
+export function isManagedWorktreePath(wtPath: string): boolean {
+  if (typeof wtPath !== 'string' || wtPath.length === 0 || wtPath.includes('\0')) return false;
+  const root = path.resolve(path.join(agentDir(), 'subagent-worktrees'));
+  const resolved = path.resolve(wtPath);
+  return resolved.startsWith(root + path.sep);
+}
+
 /**
  * Remove a worktree. Prefers `git worktree remove --force` when repoRoot is a
  * live repo (keeps git's worktree registry clean); falls back to rmSync.
  * Never throws.
  */
 export function removeWorktree(repoRoot: string | null, wtPath: string): void {
+  if (!isManagedWorktreePath(wtPath)) return;
   try {
     if (repoRoot !== null && findRepoRoot(repoRoot) !== null) {
       const res = git(['-C', repoRoot, 'worktree', 'remove', '--force', wtPath]);

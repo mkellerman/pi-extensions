@@ -839,4 +839,64 @@ describe('runWorkflow', () => {
     expect(fake.calls.length).toBe(3);
     for (const call of fake.calls) expect(call.signal).toBe(controller.signal);
   });
+
+  it('returns a typed result for dependency cycles instead of rejecting', async () => {
+    const fake = makeFake(() => ok('never'));
+    const result = await run(
+      {
+        name: 'cycle',
+        stages: [
+          { id: 'a', needs: ['b'], prompt: 'a' },
+          { id: 'b', needs: ['a'], prompt: 'b' },
+        ],
+      },
+      fake,
+    );
+    expect(result.ok).toBe(false);
+    expect(result.outcomes.a).toMatchObject({ ok: false, kind: 'skipped' });
+    expect(result.outcomes.a?.ok === false && result.outcomes.a.error).toMatch(/cycle/i);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it('rejects invalid concurrency as a typed result without wedging the scheduler', async () => {
+    const fake = makeFake(() => ok('never'));
+    const result = await run({ name: 'bad-concurrency', concurrency: 0, stages: [{ id: 'a', prompt: 'a' }] }, fake);
+    expect(result.ok).toBe(false);
+    expect(result.outcomes.a).toMatchObject({ ok: false, kind: 'skipped' });
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it('includes usage from failed stage attempts in workflow accounting', async () => {
+    const fake = makeFake(() => crash('boom'));
+    const result = await run(
+      { name: 'failed-usage', stages: [{ id: 'a', needs: [], prompt: 'a', retries: 1 }] },
+      fake,
+    );
+    expect(result.ok).toBe(false);
+    expect(result.usage.totalTokens).toBe(10);
+    expect(result.outcomes.a).toMatchObject({ ok: false, kind: 'crashed', usage: { totalTokens: 10 } });
+  });
+
+  it('keeps prototype-like and path-like stage ids isolated in maps and artifacts', async () => {
+    const fake = makeFake((opts) => ok(`done:${opts.prompt}`));
+    const runDir = tmpRunDir();
+    const result = await run(
+      {
+        name: 'safe-stage-ids',
+        stages: [
+          { id: '__proto__', needs: [], prompt: 'first' },
+          { id: 'nested/stage', needs: ['__proto__'], prompt: (ctx) => `after:${ctx.results['__proto__']?.ok}` },
+        ],
+      },
+      fake,
+      { runDir },
+    );
+    expect(result.ok).toBe(true);
+    expect(result.outcomes['__proto__']?.ok).toBe(true);
+    expect(result.outcomes['nested/stage']?.ok).toBe(true);
+    const files = fs.readdirSync(path.join(runDir, 'stages'));
+    expect(files).toHaveLength(2);
+    expect(files.some((f) => f.includes('..'))).toBe(false);
+  });
+
 });

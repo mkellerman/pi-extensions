@@ -61,12 +61,14 @@ import {
 } from './runtime/index.js';
 import { Type } from 'typebox';
 import { scopeAgentRuns, scopeFleetRuns, type FleetScope } from './sessions/fleet.js';
+import { scanSessionCatalog, type SessionCatalogRecord } from './sessions/catalog.js';
 import { OutboundPolicy, deriveAddr, readRecord } from './messaging/core.js';
 import { resolveRelayRoot } from './messaging/registry.js';
 import { registerRelay } from './messaging/index.js';
 import { panelRelayTarget, sendFamilyMessage } from './sessions/relay-family.js';
 import { AgentsPanelOverlay } from './ui/agents-panel-ui.js';
-import { loadAgentsConfig } from './agents-config.js';
+import { AgentsStatusline, type AgentStatusCounts } from './ui/agents-statusline.js';
+import { DEFAULT_MAX_PARALLEL_AGENTS, loadAgentsConfig } from './agents-config.js';
 import { openAgentsSettingsMenu } from './ui/agents-settings-menu.js';
 
 const ARTIFACTS_ROOT = path.join(getAgentDir(), 'subagent-runs');
@@ -76,10 +78,10 @@ const STATUS_KEY = 'subagents';
 const INLINE_WIDGET_KEY = 'subagents-inline';
 /** Overlay shortcuts. Neither captures unmodified navigation keys. */
 const RADAR_SHORTCUT = 'alt+ctrl+f';
-const AGENTS_SHORTCUT = 'ctrl+shift+a';
+const AGENTS_SHORTCUT = 'alt+a';
+const LEGACY_AGENTS_SHORTCUT = 'ctrl+shift+a';
 const STATUS_INTERVAL = 2000;
 const MAX_TASKS = 8;
-const DEFAULT_TOOLS = ['read', 'grep', 'find', 'ls'];
 const TREE_MUTATING_TOOLS = new Set(['edit', 'write', 'bash']);
 const MAX_TASK_OUTPUT_CHARS = 4000;
 const MAX_FLEET_LIST = 20;
@@ -104,6 +106,16 @@ interface TaskSpec {
   background?: boolean | undefined;
   allowTreeMutation?: boolean | undefined;
   worktree?: boolean | undefined;
+  taskGroupId?: string | undefined;
+  parentTaskGroupId?: string | undefined;
+  taskGroupLabel?: string | undefined;
+}
+
+interface TaskGroupSpec {
+  id: string;
+  label?: string | undefined;
+  parentId?: string | undefined;
+  tasks: TaskSpec[];
 }
 
 type TaskStatus = 'pending' | 'working' | 'done' | 'error' | 'background';
@@ -118,32 +130,100 @@ type TaskProgress = {
   text?: string | undefined;
   tokens?: SpawnUsage | undefined;
   runId?: string | undefined;
+  queueDurationMs?: number | undefined;
+  executionDurationMs?: number | undefined;
+  taskGroupId?: string | undefined;
+  parentTaskGroupId?: string | undefined;
+  taskGroupLabel?: string | undefined;
 };
 
 type DispatchDetails = {
   tasks: TaskProgress[];
   settled: boolean;
+  maxParallel?: number | undefined;
 };
 
+function flattenTaskGroups(tasks: TaskSpec[], groups: TaskGroupSpec[] | undefined): { specs?: TaskSpec[]; error?: string } {
+  if (!groups || groups.length === 0) return { specs: tasks };
+  const ids = new Set<string>();
+  for (const group of groups) {
+    if (!group || typeof group.id !== 'string' || !group.id.trim()) return { error: 'Each task group needs a non-empty id.' };
+    if (ids.has(group.id)) return { error: `Duplicate task group id: ${group.id}` };
+    ids.add(group.id);
+  }
+  for (const group of groups) {
+    if (group.parentId && !ids.has(group.parentId)) return { error: `Unknown parent task group: ${group.parentId}` };
+    const seen = new Set<string>();
+    let parent = group.parentId;
+    while (parent) {
+      if (parent === group.id || seen.has(parent)) return { error: `Task group cycle involving ${group.id}` };
+      seen.add(parent);
+      parent = groups.find((candidate) => candidate.id === parent)?.parentId;
+    }
+  }
+  const grouped = groups.flatMap((group) => group.tasks.map((task) => ({
+    ...task,
+    taskGroupId: group.id,
+    parentTaskGroupId: group.parentId,
+    taskGroupLabel: group.label?.trim() || group.id,
+  })));
+  return { specs: [...tasks, ...grouped] };
+}
+
+function dispatchTaskSchema() {
+  return Type.Object({
+    task: Type.String({ description: 'The full prompt for this child agent' }),
+    agent: Type.Optional(Type.String({ description: 'Label, e.g. "reviewer"' })),
+    model: Type.Optional(Type.String({ description: 'Model spec, e.g. "anthropic/claude-haiku-4-5"' })),
+    tools: Type.Optional(
+      Type.Array(Type.String(), {
+        description: 'Exact child tool allowlist. Omit to inherit pi built-ins (read, bash, edit, write).',
+      }),
+    ),
+    systemPrompt: Type.Optional(Type.String({ description: 'Appended to the child system prompt' })),
+    background: Type.Optional(Type.Boolean({ description: 'Run detached; check results via the fleet tool' })),
+    allowTreeMutation: Type.Optional(
+      Type.Boolean({
+        description: 'Required for an explicit tools list containing edit/write/bash; such tasks run sequentially after the parallel batch',
+      }),
+    ),
+    worktree: Type.Optional(
+      Type.Boolean({
+        description: 'Run in an isolated git worktree; writes never touch the caller tree and mutating tasks stay parallel',
+      }),
+    ),
+  });
+}
+
 function wantsTreeMutation(spec: TaskSpec): boolean {
+  // Omitted tools inherit pi's parent built-in policy. The parent policy is
+  // trusted by default; the explicit allowlist path remains guarded because
+  // it is a deliberate request to grant potentially mutating capabilities.
   // Worktree-isolated tasks never touch the caller's tree, so they need
   // neither the allowTreeMutation declaration nor serialization.
-  if (spec.worktree) return false;
-  return (spec.tools ?? []).some((tool) => TREE_MUTATING_TOOLS.has(tool));
+  if (spec.worktree || spec.tools === undefined) return false;
+  return spec.tools.some((tool) => TREE_MUTATING_TOOLS.has(tool));
 }
 
 function toSpawnOptions(spec: TaskSpec, cwd: string, parentSession: string | undefined): SpawnOptions {
   const opts: SpawnOptions = {
     prompt: spec.task,
-    tools: spec.tools ?? DEFAULT_TOOLS,
     cwd,
     extensionPaths: [CHILD_EXTENSION_PATH],
     relayEnabled: true,
   };
+  // Omitting tools deliberately inherits pi's normal built-in policy
+  // (read/bash/edit/write). An explicit list remains an exact allowlist.
+  // Extensions and orchestration tools are still excluded by the hermetic
+  // child loader below.
+  if (spec.tools !== undefined) opts.tools = [...spec.tools];
   if (spec.agent) opts.agent = spec.agent;
   if (spec.model) opts.model = spec.model;
   if (spec.systemPrompt) opts.systemPrompt = spec.systemPrompt;
   if (spec.worktree) opts.worktree = true;
+  if (spec.taskGroupId) opts.taskGroupId = spec.taskGroupId;
+  if (spec.parentTaskGroupId) opts.parentTaskGroupId = spec.parentTaskGroupId;
+  if (spec.taskGroupLabel) opts.taskGroupLabel = spec.taskGroupLabel;
   if (parentSession) opts.parentSession = parentSession;
   return opts;
 }
@@ -181,8 +261,11 @@ function relativeTime(timestamp: number): string {
 
 function formatRunLine(run: RunArtifact): string {
   const bits = [run.status, formatSeconds(run.startedAt, run.endedAt) + (run.endedAt ? '' : '…')];
+  if (run.queueDurationMs !== undefined) bits.push(`queued ${Math.round(run.queueDurationMs)}ms`);
+  if (run.executionDurationMs !== undefined) bits.push(`exec ${Math.round(run.executionDurationMs)}ms`);
   const tokens = formatTokens(run.usage);
-  return `- ${run.runId.slice(0, 8)} [${run.namespace}]${run.agent ? ` ${run.agent}` : ''} — ${bits.join(', ')}${tokens} · ${short(run.promptPreview ?? '', 60)}`;
+  const group = run.taskGroupLabel ? ` [${run.taskGroupLabel}]` : '';
+  return `- ${run.runId.slice(0, 8)} [${run.namespace}]${group}${run.agent ? ` ${run.agent}` : ''} — ${bits.join(', ')}${tokens} · ${short(run.promptPreview ?? '', 60)}`;
 }
 
 function collectFleet(live: RunArtifact[]): RunArtifact[] {
@@ -196,16 +279,96 @@ function collectFleet(live: RunArtifact[]): RunArtifact[] {
   return [...byId.values()].sort((a, b) => b.startedAt - a.startedAt);
 }
 
+function sessionRun(record: SessionCatalogRecord): RunArtifact {
+  const mirror = record.artifacts.find((run) => run.sessionFile === record.sessionFile);
+  const status: RunArtifact['status'] =
+    record.lifecycle === 'running' ? 'running' : record.lifecycle === 'idle' ? 'completed' : 'failed';
+  return {
+    ...(mirror ?? {}),
+    runId: `session:${record.identity}`,
+    namespace: 'session',
+    agent: record.name ?? 'session',
+    status,
+    promptPreview: record.firstPrompt ?? record.name ?? record.cwd ?? record.sessionId ?? 'session',
+    startedAt: record.createdAt,
+    ...(status === 'running' ? {} : { endedAt: record.modifiedAt }),
+    ...(record.parentSession ? { ownerSession: record.parentSession } : {}),
+    sessionFile: record.sessionFile,
+    ...(mirror?.program ? { program: mirror.program } : {}),
+    ...(mirror?.output ? { output: mirror.output } : {}),
+    ...(mirror?.usage ? { usage: mirror.usage } : {}),
+  };
+}
+
+let agentsCatalogCacheAt = 0;
+let agentsCatalogCache: RunArtifact[] = [];
+function synthesizeTaskGroups(runs: readonly RunArtifact[]): RunArtifact[] {
+  const members = new Map<string, RunArtifact[]>();
+  for (const run of runs) {
+    if (!run.taskGroupId || run.runKind === 'group') continue;
+    const list = members.get(run.taskGroupId) ?? [];
+    list.push(run);
+    members.set(run.taskGroupId, list);
+  }
+  const groups: RunArtifact[] = [];
+  for (const [id, children] of members) {
+    const first = children[0]!;
+    const active = children.some((run) => run.status === 'queued' || run.status === 'running');
+    const failed = children.some((run) => run.status === 'failed' || run.status === 'aborted');
+    const startedAt = Math.min(...children.map((run) => run.startedAt));
+    const ended = children.every((run) => run.endedAt !== undefined);
+    const endedAt = ended ? Math.max(...children.map((run) => run.endedAt ?? startedAt)) : undefined;
+    groups.push({
+      runId: `group:${id}`,
+      namespace: 'subagents-group',
+      agent: first.taskGroupLabel ?? id,
+      status: active ? 'running' : failed ? 'failed' : 'completed',
+      promptPreview: `${first.taskGroupLabel ?? id} (${children.length} task${children.length === 1 ? '' : 's'})`,
+      startedAt,
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      ...(first.ownerSession ? { ownerSession: first.ownerSession } : {}),
+      taskGroupId: id,
+      ...(first.parentTaskGroupId ? { parentTaskGroupId: first.parentTaskGroupId } : {}),
+      taskGroupLabel: first.taskGroupLabel ?? id,
+      runKind: 'group',
+    });
+  }
+  return groups;
+}
+
+function collectAgentsRuns(runtime: SubagentRuntime): RunArtifact[] {
+  const now = Date.now();
+  if (now - agentsCatalogCacheAt < 1000) return agentsCatalogCache.map((run) => ({ ...run }));
+  const live = runtime.listRuns() as RunArtifact[];
+  const base = collectFleet(live);
+  const sessions = scanSessionCatalog({
+    artifactsRoot: null,
+    persistedArtifacts: base,
+    liveArtifacts: live,
+    now,
+  });
+  const byId = new Map<string, RunArtifact>();
+  const representedFiles = new Set(sessions.map((record) => record.sessionFile));
+  for (const run of base) {
+    if (!run.sessionFile || !representedFiles.has(run.sessionFile)) byId.set(run.runId, run);
+  }
+  for (const record of sessions) byId.set(`session:${record.identity}`, sessionRun(record));
+  for (const group of synthesizeTaskGroups([...byId.values()])) byId.set(group.runId, group);
+  agentsCatalogCacheAt = now;
+  agentsCatalogCache = [...byId.values()].sort((a, b) => b.startedAt - a.startedAt);
+  return agentsCatalogCache.map((run) => ({ ...run }));
+}
+
 function collectFleetForScope(
   runtime: SubagentRuntime,
   scope: FleetScope,
   parentSession: string | undefined,
 ): RunArtifact[] {
   const live = runtime.listRuns() as RunArtifact[];
-  if (scope === 'current' && !parentSession) {
-    return live.filter((run) => run.status === 'queued' || run.status === 'running');
-  }
-  return scopeFleetRuns(collectFleet(live), scope, parentSession);
+  const scoped = scope === 'current' && !parentSession
+    ? live.filter((run) => run.status === 'queued' || run.status === 'running')
+    : scopeFleetRuns(collectFleet(live), scope, parentSession);
+  return [...synthesizeTaskGroups(scoped), ...scoped];
 }
 
 function postText(pi: ExtensionAPI, ctx: ExtensionCommandContext, text: string) {
@@ -264,11 +427,16 @@ function taskIcon(status: TaskStatus, theme: Theme, frame: number): string {
 
 function taskSubLine(task: TaskProgress, theme: Theme): string {
   const elapsed = task.startedAt ? theme.fg('dim', ` (${formatSeconds(task.startedAt, task.doneAt)})`) : '';
+  const timing = [
+    task.queueDurationMs !== undefined ? `queued ${Math.round(task.queueDurationMs)}ms` : undefined,
+    task.executionDurationMs !== undefined ? `exec ${Math.round(task.executionDurationMs)}ms` : undefined,
+  ].filter(Boolean).join(' · ');
+  const timingText = timing ? theme.fg('dim', ` · ${timing}`) : '';
   switch (task.status) {
     case 'done':
-      return `${theme.fg('success', 'done')}${elapsed}${theme.fg('dim', formatTokens(task.tokens))}`;
+      return `${theme.fg('success', 'done')}${elapsed}${timingText}${theme.fg('dim', formatTokens(task.tokens))}`;
     case 'error':
-      return `${theme.fg('error', short(task.error ?? 'failed', 60))}${elapsed}`;
+      return `${theme.fg('error', short(task.error ?? 'failed', 60))}${elapsed}${timingText}`;
     case 'working': {
       const tokens = formatTokenCount(task.tokens);
       return theme.fg('dim', `working…${tokens ? ` · ${tokens}` : ''}`);
@@ -282,8 +450,13 @@ function taskSubLine(task: TaskProgress, theme: Theme): string {
 
 function renderTaskTree(tasks: TaskProgress[], theme: Theme, frame: number): string[] {
   const lines: string[] = [];
+  let previousGroup: string | undefined;
   for (let i = 0; i < tasks.length; i++) {
     const task = tasks[i]!;
+    if (task.taskGroupId && task.taskGroupId !== previousGroup) {
+      lines.push(indentLine(theme.fg('muted', `▸ ${task.taskGroupLabel ?? task.taskGroupId}`)));
+      previousGroup = task.taskGroupId;
+    }
     const model = task.model ? ` ${theme.fg('dim', task.model)}` : '';
     lines.push(indentLine(`${taskIcon(task.status, theme, frame)} ${theme.fg('accent', task.label)}${model}`));
     lines.push(indentLine(branchLine(taskSubLine(task, theme), theme)));
@@ -301,7 +474,12 @@ function createExpandedDispatchView(tasks: TaskProgress[], theme: Theme) {
       if (cachedLines && cachedWidth === width) return cachedLines;
       const contentWidth = Math.max(1, width - TREE_INDENT.length * 2);
       const lines: string[] = [''];
+      let previousGroup: string | undefined;
       for (const task of tasks) {
+        if (task.taskGroupId && task.taskGroupId !== previousGroup) {
+          lines.push(indentLine(theme.fg('muted', `▸ ${task.taskGroupLabel ?? task.taskGroupId}`)));
+          previousGroup = task.taskGroupId;
+        }
         const model = task.model ? ` ${theme.fg('dim', task.model)}` : '';
         lines.push(indentLine(`${taskIcon(task.status, theme, 0)} ${theme.fg('accent', task.label)}${model}`));
         lines.push(indentLine(branchLine(taskSubLine(task, theme), theme)));
@@ -534,6 +712,9 @@ class FleetOverlay implements Component, Focusable {
       relativeTime(run.startedAt),
     ];
     if (run.usage) meta.push(`${(run.usage.totalTokens / 1000).toFixed(1)}k tok`);
+    if (run.queueDurationMs !== undefined) meta.push(`queued ${Math.round(run.queueDurationMs)}ms`);
+    if (run.executionDurationMs !== undefined) meta.push(`exec ${Math.round(run.executionDurationMs)}ms`);
+    if (run.taskGroupLabel) meta.push(`group ${run.taskGroupLabel}`);
     const turns = run.transcript?.filter((e) => e.kind === 'turn').length ?? 0;
     const tools = run.transcript?.filter((e) => e.kind === 'tool').length ?? 0;
     if (turns + tools > 0) meta.push(`${turns} turn${turns === 1 ? '' : 's'} · ${tools} tool${tools === 1 ? '' : 's'}`);
@@ -1180,7 +1361,7 @@ function openAgentsOverlay(
 ): Promise<void> {
   const parentSession = ctx.sessionManager.getSessionFile();
   const getRuns = () => {
-    const all = collectFleet(runtime.listRuns() as RunArtifact[]);
+    const all = collectAgentsRuns(runtime);
     const representedSessions = new Set(all.flatMap((run) => (run.sessionFile ? [run.sessionFile] : [])));
     const ownerSessions = [...new Set(all.flatMap((run) => (run.ownerSession ? [run.ownerSession] : [])))];
     const parents = ownerSessions
@@ -1207,24 +1388,86 @@ function openAgentsOverlay(
   };
   const root = resolveRelayRoot(process.env.PI_RELAY_DIR ?? path.join(getAgentDir(), 'relay'));
   const policy = new OutboundPolicy();
-  const sendMessage = async (run: RunArtifact, body: string): Promise<void> => {
-    const target = panelRelayTarget(parentSession, run);
-    if (!target) {
-      ctx.ui.notify('This run has no addressable direct-child relay session.', 'warning');
+  const deleteRun = async (run: RunArtifact): Promise<void> => {
+    if (!run.sessionFile || run.sessionFile === parentSession || !run.ownerSession) {
+      ctx.ui.notify('Only completed child sessions can be deleted from this view.', 'warning');
       return;
     }
-    const selfAddr = deriveAddr(ctx.sessionManager.getCwd() ?? ctx.cwd, ctx.sessionManager.getSessionId());
-    const self = readRecord(root, selfAddr);
-    if (!self) {
-      ctx.ui.notify('Parent relay session is not registered.', 'warning');
+    const sessionsRoot = path.resolve(getAgentDir(), 'sessions');
+    const sessionPath = path.resolve(run.sessionFile);
+    const relative = path.relative(sessionsRoot, sessionPath);
+    if (relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) {
+      ctx.ui.notify('Refusing to delete a session outside the Pi session catalog.', 'warning');
       return;
     }
+    let stat: fs.Stats;
     try {
-      const receipt = await sendFamilyMessage(root, self, target, body, policy);
-      ctx.ui.notify(`Message ${receipt} for child ${target}.`, 'info');
+      stat = fs.lstatSync(sessionPath);
+    } catch {
+      ctx.ui.notify('Session file is already gone.', 'info');
+      return;
+    }
+    if (!stat.isFile() || !sessionPath.endsWith('.jsonl')) {
+      ctx.ui.notify('Refusing to delete an unsafe session path.', 'warning');
+      return;
+    }
+    const confirmed = await ctx.ui.confirm('Delete completed child session?', sessionPath);
+    if (!confirmed) return;
+    try {
+      fs.unlinkSync(sessionPath);
+      ctx.ui.notify('Completed child session deleted.', 'info');
     } catch (error) {
       ctx.ui.notify(error instanceof Error ? error.message : String(error), 'warning');
     }
+  };
+  let closeOverlay: (() => void) | undefined;
+  const openSession = async (run: RunArtifact): Promise<void> => {
+    if (!run.sessionFile) {
+      ctx.ui.notify('This row has no resumable session file.', 'warning');
+      return;
+    }
+    if (!('switchSession' in ctx) || typeof ctx.switchSession !== 'function') {
+      ctx.ui.notify('Session switching is only available from an interactive command context.', 'warning');
+      return;
+    }
+    try {
+      const result = await ctx.switchSession(run.sessionFile);
+      if (!result.cancelled) closeOverlay?.();
+    } catch (error) {
+      ctx.ui.notify(error instanceof Error ? error.message : String(error), 'warning');
+    }
+  };
+  const sendMessage = async (run: RunArtifact, body: string): Promise<void> => {
+    const target = panelRelayTarget(parentSession, run);
+    if (target) {
+      const selfAddr = deriveAddr(ctx.sessionManager.getCwd() ?? ctx.cwd, ctx.sessionManager.getSessionId());
+      const self = readRecord(root, selfAddr);
+      if (!self) {
+        ctx.ui.notify('Parent relay session is not registered.', 'warning');
+        return;
+      }
+      try {
+        const receipt = await sendFamilyMessage(root, self, target, body, policy);
+        ctx.ui.notify(`Message ${receipt} for child ${target}.`, 'info');
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), 'warning');
+      }
+      return;
+    }
+    if (run.sessionFile && 'switchSession' in ctx && typeof ctx.switchSession === 'function') {
+      try {
+        const result = await ctx.switchSession(run.sessionFile, {
+          withSession: async (next) => {
+            await next.sendUserMessage(body);
+          },
+        });
+        if (!result.cancelled) ctx.ui.notify('Message sent to the resumed session.', 'info');
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), 'warning');
+      }
+      return;
+    }
+    ctx.ui.notify('This row has no addressable relay or resumable session.', 'warning');
   };
   return ctx.ui.custom<void>(
     (tui, theme, _kb, done) => {
@@ -1232,8 +1475,9 @@ function openAgentsOverlay(
       overlay = new AgentsPanelOverlay(
         getRuns(), tui, theme, getRuns,
         () => { activeOverlays.delete(overlay); done(undefined); },
-        cancelLocal, sendMessage,
+        cancelLocal, deleteRun, sendMessage, openSession,
       );
+      closeOverlay = () => { activeOverlays.delete(overlay); done(undefined); };
       activeOverlays.add(overlay);
       return overlay;
     },
@@ -1252,6 +1496,11 @@ function openFleetOverlay(
   const getRuns = () => collectFleetForScope(runtime, scope, parentSession);
   const all = getRuns();
   const cancelRun = (runId: string) => {
+    const grouped = getRuns().find((run) => run.runId === runId);
+    if (grouped?.runKind === 'group') {
+      ctx.ui.notify('Select a child run to cancel; logical groups are summaries.', 'warning');
+      return;
+    }
     const controller = cancellables.get(runId);
     if (!controller) {
       const fresh = collectFleet(runtime.listRuns() as RunArtifact[]);
@@ -1284,32 +1533,28 @@ function openFleetOverlay(
   );
 }
 
-/** Reflect active runs owned by this pi session in the footer statusline. */
-function refreshStatusline(
-  ui: ExtensionUIContext,
-  theme: Theme | null,
-  runtime: SubagentRuntime,
-  parentSession: string | undefined,
-): void {
-  let active: RunArtifact[];
+function getAgentStatusCounts(runtime: SubagentRuntime, parentSession: string | undefined): AgentStatusCounts {
   try {
-    active = collectFleetForScope(runtime, 'current', parentSession);
+    const all = collectAgentsRuns(runtime);
+    const runs = (parentSession ? scopeAgentRuns(all, parentSession) : all).filter((run) => run.runKind !== 'group');
+    let running = 0;
+    let idle = 0;
+    let inactive = 0;
+    for (const run of runs) {
+      if (run.status === 'queued' || run.status === 'running') running++;
+      else if (run.status === 'completed' && run.sessionFile) idle++;
+      else inactive++;
+    }
+    return { total: runs.length, running, idle, inactive };
   } catch {
-    return;
+    return { total: 0, running: 0, idle: 0, inactive: 0 };
   }
-  if (active.length === 0) {
-    ui.setStatus(STATUS_KEY, undefined);
-    return;
-  }
-  const text = theme
-    ? `${theme.fg('accent', '●')} ${theme.fg('dim', 'fleet ')}${theme.fg('accent', String(active.length))}${theme.fg('dim', ' working')}`
-    : `fleet ${active.length} working`;
-  ui.setStatus(STATUS_KEY, text);
 }
 
+let agentsStatusline: AgentsStatusline | undefined;
 let statusTimer: ReturnType<typeof setInterval> | undefined;
 let statusUi: ExtensionUIContext | null = null;
-let statusTheme: Theme | null = null;
+let statusTui: TUI | null = null;
 let statusParentSession: string | undefined;
 
 // ── & dispatch prefix: inline single-subagent runs ────────────────────────
@@ -1448,12 +1693,29 @@ export function registerSubagents(pi: ExtensionAPI) {
   pi.on('session_start', (_event, ctx) => {
     if (!ctx.hasUI) return;
     statusUi = ctx.ui;
-    statusTheme = (ctx.ui as ExtensionUIContext).theme ?? null;
     statusParentSession = ctx.sessionManager.getSessionFile();
-    refreshStatusline(statusUi, statusTheme, runtime, statusParentSession);
+    if (ctx.hasUI) {
+      ctx.ui.setFooter((tui, theme) => {
+        statusTui = tui;
+        const footer = new AgentsStatusline(
+          theme,
+          () => getAgentStatusCounts(runtime, statusParentSession),
+          () => { void openAgentsOverlay(ctx, runtime); },
+          () => { tui.setFocus(null); },
+        );
+        footer.refresh();
+        agentsStatusline = footer;
+        return footer;
+      });
+    }
+    agentsStatusline?.refresh();
+    agentsStatusline?.invalidate();
     if (statusTimer) clearInterval(statusTimer);
     statusTimer = setInterval(() => {
-      if (statusUi) refreshStatusline(statusUi, statusTheme ?? widgetTheme, runtime, statusParentSession);
+      if (statusUi && agentsStatusline) {
+        agentsStatusline.refresh();
+        agentsStatusline.invalidate();
+      }
     }, STATUS_INTERVAL);
   });
 
@@ -1472,8 +1734,10 @@ export function registerSubagents(pi: ExtensionAPI) {
       clearInterval(statusTimer);
       statusTimer = undefined;
     }
-    statusUi?.setStatus(STATUS_KEY, undefined);
+    statusUi?.setFooter(undefined);
+    agentsStatusline = undefined;
     statusUi = null;
+    statusTui = null;
     statusParentSession = undefined;
     for (const overlay of activeOverlays) overlay.stop();
     activeOverlays.clear();
@@ -1490,53 +1754,50 @@ export function registerSubagents(pi: ExtensionAPI) {
     name: 'dispatch',
     label: 'Dispatch Subagents',
     description: [
+      'Use this tool whenever the user asks for child agents, workers, subagents, fan-out, or',
+      'concurrency across independent tasks—even when each individual task is trivial. Never',
+      'replace an explicit agent/fan-out request with Python threads, shell jobs, or direct bash.',
       'Fan out focused child agents in parallel: independent research questions, parallel reviews,',
       'second opinions, or scoped file investigations. Each child runs hermetically (no user',
-      'extensions/skills/context files) with a read-only tool allowlist unless overridden, and',
-      'returns its final answer. Children cannot spawn children. Not for trivial questions or',
-      'sequential work — dispatch only when tasks are independent and parallel.',
-      'Tasks whose tools include edit, write, or bash mutate the shared working tree: they require',
-      'allowTreeMutation: true and run sequentially after the parallel batch. Prefer worktree: true',
-      'for builders instead — isolated worktrees stay parallel and hand off a patch for central integration.',
+      'extensions/skills/context files) and cannot spawn children of its own. Omit tools to',
+      'inherit the parent session’s normal built-in policy; provide tools only for an exact',
+      'custom allowlist. Dispatch remains for independent work, including explicit trivial-task',
+      'concurrency requests. An explicit allowlist containing edit/write/bash requires',
+      'allowTreeMutation: true or worktree: true; isolated worktrees stay parallel and hand off',
+      'a patch for central integration.',
     ].join(' '),
     promptSnippet: 'Fan out parallel child agents for independent subtasks',
     promptGuidelines: [
-      `Use dispatch for independent parallel subtasks (max ${MAX_TASKS}); never for sequential work or trivial questions.`,
-      'Children default to read-only tools (read, grep, find, ls). Pass tools explicitly for builders.',
+      `Use dispatch for every explicit child/worker/subagent/fan-out request (max ${MAX_TASKS});`,
+      'the explicit request overrides the fact that an individual task is trivial.',
+      'Omit tools to inherit the parent session’s normal built-in policy (read, bash, edit, write).',
+      'Pass tools only when an exact custom allowlist is needed; child extensions and orchestration tools remain excluded.',
+      'For an explicit allowlist containing edit/write/bash, set allowTreeMutation: true or worktree: true.',
+      'Use groups with stable ids and parentId when the user asks for logical top-level tasks with children; groups are orchestrated by this parent call.',
       'Set background: true for long-running tasks; results surface via the fleet tool.',
-      'Tasks with edit/write/bash tools need allowTreeMutation: true and serialize after the parallel batch — or set worktree: true to isolate them and keep them parallel.',
     ],
     parameters: Type.Object({
-      tasks: Type.Array(
-        Type.Object({
-          task: Type.String({ description: 'The full prompt for this child agent' }),
-          agent: Type.Optional(Type.String({ description: 'Label, e.g. "reviewer"' })),
-          model: Type.Optional(Type.String({ description: 'Model spec, e.g. "anthropic/claude-haiku-4-5"' })),
-          tools: Type.Optional(
-            Type.Array(Type.String(), { description: 'Tool allowlist; default read-only (read, grep, find, ls)' }),
-          ),
-          systemPrompt: Type.Optional(Type.String({ description: 'Appended to the child system prompt' })),
-          background: Type.Optional(Type.Boolean({ description: 'Run detached; check results via the fleet tool' })),
-          allowTreeMutation: Type.Optional(
-            Type.Boolean({
-              description:
-                'Required when tools include edit/write/bash; such tasks run sequentially after the parallel batch',
-            }),
-          ),
-          worktree: Type.Optional(
-            Type.Boolean({
-              description:
-                'Run in an isolated git worktree; writes never touch your tree. The full change set (incl. new files) lands as a .patch next to the run artifact — integrate centrally. Mutating tools stay parallel and need no allowTreeMutation.',
-            }),
-          ),
-        }),
+      tasks: Type.Optional(Type.Array(dispatchTaskSchema())),
+      groups: Type.Optional(
+        Type.Array(
+          Type.Object({
+            id: Type.String({ description: 'Stable logical group id' }),
+            label: Type.Optional(Type.String({ description: 'Display label for the group' })),
+            parentId: Type.Optional(Type.String({ description: 'Parent logical group id' })),
+            tasks: Type.Array(dispatchTaskSchema(), { description: 'Peer child tasks in this logical group' }),
+          }),
+          { description: 'Optional nested logical task groups. Groups are orchestrated by the parent dispatch call.' },
+        ),
       ),
     }),
 
     async execute(toolCallId, params, signal, onUpdate, ctx) {
-      const specs = params.tasks as TaskSpec[];
+      const baseTasks = (params.tasks ?? []) as TaskSpec[];
+      const flattened = flattenTaskGroups(baseTasks, params.groups as TaskGroupSpec[] | undefined);
+      if (flattened.error) return toolResult(`Invalid dispatch groups: ${flattened.error}`);
+      const specs = flattened.specs ?? [];
       if (specs.length === 0) {
-        return toolResult('dispatch requires at least one task.');
+        return toolResult('dispatch requires at least one task or grouped task.');
       }
       if (specs.length > MAX_TASKS) {
         return toolResult(`Too many tasks (${specs.length}); max is ${MAX_TASKS}. Split into multiple dispatch calls.`);
@@ -1550,10 +1811,13 @@ export function registerSubagents(pi: ExtensionAPI) {
       const parentSession = ctx.sessionManager?.getSessionFile();
 
       const progress = new Map<TaskSpec, TaskProgress>();
-      const details: DispatchDetails = { tasks: [], settled: false };
+      const details: DispatchDetails = { tasks: [], settled: false, maxParallel: agentsConfig.maxParallelAgents ?? DEFAULT_MAX_PARALLEL_AGENTS };
       for (const spec of specs) {
         const task: TaskProgress = { label: spec.agent ?? short(spec.task, 40), status: 'pending' };
         if (spec.model) task.model = spec.model;
+        if (spec.taskGroupId) task.taskGroupId = spec.taskGroupId;
+        if (spec.parentTaskGroupId) task.parentTaskGroupId = spec.parentTaskGroupId;
+        if (spec.taskGroupLabel) task.taskGroupLabel = spec.taskGroupLabel;
         progress.set(spec, task);
         details.tasks.push(task);
       }
@@ -1569,6 +1833,10 @@ export function registerSubagents(pi: ExtensionAPI) {
       emit();
 
       const settle = (task: TaskProgress, result: SpawnResult) => {
+        const timing = task.runId ? runtime.listRuns().find((run) => run.runId === task.runId) : undefined;
+        if (timing?.runningAt !== undefined) task.startedAt = timing.runningAt;
+        task.queueDurationMs = timing?.queueDurationMs;
+        task.executionDurationMs = timing?.executionDurationMs;
         task.doneAt = Date.now();
         task.tokens = result.usage;
         if (result.ok) {
@@ -1593,10 +1861,10 @@ export function registerSubagents(pi: ExtensionAPI) {
           } else {
             const task = progress.get(spec)!;
             task.status = 'error';
-            task.error = 'refused: edit/write/bash require allowTreeMutation';
+            task.error = 'refused: an explicit edit/write/bash allowlist requires allowTreeMutation';
             task.doneAt = Date.now();
             lines.push(
-              `## ✗ ${task.label} — refused\n\nTools include edit/write/bash, which mutate the shared working tree. Resubmit with allowTreeMutation: true (the task will run sequentially, after the parallel batch).`,
+              `## ✗ ${task.label} — refused\n\nAn explicit tools list includes edit/write/bash, which may mutate the shared working tree. Resubmit with allowTreeMutation: true (the task will run sequentially, after the parallel batch) or worktree: true.`,
             );
           }
         } else {
@@ -1604,6 +1872,11 @@ export function registerSubagents(pi: ExtensionAPI) {
         }
       }
       emit();
+      const capacity = details.maxParallel ?? specs.length;
+      const available = Math.max(0, capacity - runtime.activeCount());
+      const admitted = Math.min(specs.length, available);
+      const queued = Math.max(0, specs.length - admitted);
+      lines.push(`Dispatching ${specs.length} task${specs.length === 1 ? '' : 's'} (max ${capacity} concurrent; ${admitted} can start now, ${queued} queued).`);
 
       const background = runnable.filter((s) => s.background);
       const foreground = runnable.filter((s) => !s.background);
@@ -1626,6 +1899,11 @@ export function registerSubagents(pi: ExtensionAPI) {
         // session is ending, and an unhandled rejection is worse than a lost notification.
         void done
           .then((result) => {
+            const timing = runtime.listRuns().find((run) => run.runId === runId);
+            task.startedAt = timing?.runningAt ?? task.startedAt;
+            task.doneAt = timing?.endedAt ?? Date.now();
+            task.queueDurationMs = timing?.queueDurationMs;
+            task.executionDurationMs = timing?.executionDurationMs;
             backgroundRuns.delete(runId);
             refreshBackgroundWidget();
             pi.sendMessage({
@@ -1718,7 +1996,8 @@ export function registerSubagents(pi: ExtensionAPI) {
 
     renderCall(args, theme, ctx) {
       widgetTheme = theme;
-      const count = Array.isArray(args?.tasks) ? args.tasks.length : 0;
+      const count = (Array.isArray(args?.tasks) ? args.tasks.length : 0) +
+        (Array.isArray(args?.groups) ? args.groups.reduce((sum: number, group: any) => sum + (Array.isArray(group?.tasks) ? group.tasks.length : 0), 0) : 0);
 
       if (!ctx?.isPartial) {
         clearSpinner(ctx);
@@ -1845,52 +2124,48 @@ export function registerSubagents(pi: ExtensionAPI) {
   });
 
   pi.registerCommand('agents', {
-    description: 'Manage agents — view all agents and configure settings',
+    description: 'Open the agents dashboard; use `/agents settings` to configure agents',
     handler: async (args, ctx) => {
       if (!ctx.hasUI) {
         postText(
           pi,
           ctx,
-          collectFleet(runtime.listRuns() as RunArtifact[])
+          collectAgentsRuns(runtime)
             .slice(0, MAX_FLEET_LIST)
             .map(formatRunLine)
             .join('\n') || 'No subagent runs found.',
         );
         return;
       }
-
-      const mainMenu = async (): Promise<void> => {
-        const parentSession = ctx.sessionManager.getSessionFile();
-        const allRuns = collectFleet(runtime.listRuns() as RunArtifact[]);
-        const agentCount = parentSession ? scopeAgentRuns(allRuns, parentSession).length : allRuns.length;
-        const choice = await ctx.ui.select('Agents', [`View all agents (${agentCount})`, 'Settings']);
-        if (!choice) return;
-        if (choice.startsWith('View all agents')) {
-          await openAgentsOverlay(ctx, runtime);
-          return;
-        }
-        if (choice === 'Settings') {
-          await openAgentsSettingsMenu(ctx.ui, agentsConfig, runtime, mainMenu);
-        }
-      };
-
       if (args.trim() === 'settings') {
-        await openAgentsSettingsMenu(ctx.ui, agentsConfig, runtime, mainMenu);
-        return;
-      }
-      await mainMenu();
-    },
-  });
-
-  pi.registerShortcut(AGENTS_SHORTCUT, {
-    description: 'Open the subagent agents panel',
-    handler: async (ctx) => {
-      if (!ctx.hasUI) {
-        ctx.ui.notify('The agents panel needs the TUI.', 'warning');
+        await openAgentsSettingsMenu(ctx.ui, agentsConfig, runtime);
         return;
       }
       await openAgentsOverlay(ctx, runtime);
     },
+  });
+
+  const openAgentsShortcut = async (ctx: ExtensionContext) => {
+    if (!ctx.hasUI) {
+      ctx.ui.notify('The agents panel needs the TUI.', 'warning');
+      return;
+    }
+    await openAgentsOverlay(ctx, runtime);
+  };
+  pi.registerShortcut(AGENTS_SHORTCUT, {
+    description: 'Focus the agents statusline',
+    handler: async (ctx) => {
+      if (statusTui && agentsStatusline) {
+        statusTui.setFocus(agentsStatusline);
+        statusTui.requestRender();
+        return;
+      }
+      await openAgentsShortcut(ctx);
+    },
+  });
+  pi.registerShortcut(LEGACY_AGENTS_SHORTCUT, {
+    description: 'Open the subagent agents panel',
+    handler: openAgentsShortcut,
   });
 
   pi.registerCommand('fleet', {

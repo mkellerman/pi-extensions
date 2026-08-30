@@ -19,7 +19,7 @@ export async function openAgentsSettingsMenu(
   ui: AgentsSettingsUI,
   config: AgentsConfig,
   runtime: SubagentRuntime,
-  onBack: () => Promise<void>,
+  onBack?: () => Promise<void>,
 ): Promise<void> {
   await ui.custom((_tui, theme, _keybindings, done) => {
     const items: SettingItem[] = [
@@ -30,7 +30,7 @@ export async function openAgentsSettingsMenu(
           'Caps concurrently executing child agents across foreground, background, and inline dispatches. ' +
           'Additional agents remain queued. Four is recommended for predictable cost and provider load.',
         currentValue: String(config.maxParallelAgents ?? DEFAULT_MAX_PARALLEL_AGENTS),
-        values: ['1', '2', '3', '4', '6', '8'],
+        values: ['1', '2', '3', '4', '6', '7', '8'],
       },
     ];
 
@@ -61,5 +61,5 @@ export async function openAgentsSettingsMenu(
     return root;
   });
 
-  return onBack();
+  if (onBack) await onBack();
 }

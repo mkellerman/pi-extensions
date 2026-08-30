@@ -18,6 +18,7 @@ import {
   trackOutgoingAsk as trackOutgoingAskInternal,
   unreadCount as unreadCountInternal,
   watchInbox as watchInboxInternal,
+  MAX_BODY_CHARS,
   type AuditRecord,
   type InboxClaim,
   type Letter,
@@ -99,8 +100,16 @@ function assertLetter(letter: Letter): void {
   if (typeof letter.from.name !== 'string' || typeof letter.from.cwd !== 'string') {
     throw new TypeError('Invalid relay letter sender');
   }
-  if (!['message', 'ask', 'reply', 'cancel'].includes(letter.kind) || typeof letter.body !== 'string') {
-    throw new TypeError('Invalid relay letter payload');
+  if (
+    !['message', 'ask', 'reply', 'cancel'].includes(letter.kind) ||
+    typeof letter.body !== 'string' ||
+    letter.body.length > MAX_BODY_CHARS
+  ) {
+    throw new TypeError(
+      typeof letter.body === 'string' && letter.body.length > MAX_BODY_CHARS
+        ? `Relay message body exceeds ${MAX_BODY_CHARS} characters`
+        : 'Invalid relay letter payload',
+    );
   }
   if (letter.replyTo !== undefined) assertAskId(letter.replyTo);
   if (!Number.isSafeInteger(letter.ts) || letter.ts < 0) {
@@ -140,6 +149,8 @@ function isSafeOutAsk(out: OutAsk): boolean {
   try {
     assertAskId(out.askId);
     assertAddress(out.toAddr);
+    if (typeof out.body !== 'string' || out.body.length > MAX_BODY_CHARS) return false;
+    if (!Number.isSafeInteger(out.ts) || out.ts < 0) return false;
     return true;
   } catch {
     return false;

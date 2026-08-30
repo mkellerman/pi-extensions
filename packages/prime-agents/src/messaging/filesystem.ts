@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
+import * as os from 'node:os';
 
 if (process.platform !== 'darwin' && process.platform !== 'linux') {
   throw new Error(`Relay filesystem operations are unsupported on ${process.platform}`);
@@ -624,6 +625,20 @@ function openRootFd(absolute: string): number | null {
 /** Open every canonical configured-root component without following symlinks and return its pinned descriptor. */
 export function openRelayRoot(root: string, create = false): RelayDirectoryHandle | null {
   const absolute = path.resolve(root);
+  // Never treat a filesystem root as a relay store. Besides exposing unrelated
+  // files, the create path would chmod('/') (or another system root) below.
+  if (path.parse(absolute).root === absolute) unsafe(`Refusing filesystem root as relay root: ${root}`);
+  const protectedRoots = new Set([
+    path.resolve(os.homedir()),
+    path.resolve(os.tmpdir()),
+    path.resolve('/tmp'),
+    path.resolve('/var'),
+    path.resolve('/usr'),
+    path.resolve('/etc'),
+    path.resolve('/private/tmp'),
+    path.resolve('/private/var'),
+  ]);
+  if (protectedRoots.has(absolute)) unsafe(`Refusing protected directory as relay root: ${root}`);
   const traversalPath = canonicalTraversalPath(absolute);
   if (create) ensureRootDirectory(traversalPath);
 
@@ -635,13 +650,20 @@ export function openRelayRoot(root: string, create = false): RelayDirectoryHandl
     throw error;
   }
 
+  if (path.parse(canonicalRoot).root === canonicalRoot) {
+    unsafe(`Refusing filesystem root as relay root: ${root}`);
+  }
+  if (protectedRoots.has(canonicalRoot)) unsafe(`Refusing protected directory as relay root: ${root}`);
   const fd = openRootFd(canonicalRoot);
   if (fd === null) return null;
   if (create) {
     try {
+      // The relay root is a private mailbox boundary. Do not silently leave a
+      // newly-created or opened root world-readable when chmod is unavailable.
       fs.fchmodSync(fd, 0o700);
-    } catch {
-      // best-effort on filesystems that support modes
+    } catch (error) {
+      fs.closeSync(fd);
+      throw new RelayFilesystemError(`Could not secure relay root: ${root}`, { cause: error });
     }
   }
   return new RelayDirectoryHandle(fd, absolute);

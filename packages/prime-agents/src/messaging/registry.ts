@@ -246,8 +246,14 @@ export function writeRecord(root: string, record: SessionRecord): void {
 function readRecordFromDirectory(directory: RelayDirectoryHandle, addr: string): SessionRecord | null {
   const raw = directory.readFile(`${addr}.json`);
   if (raw === null) return null;
-  const parsed = JSON.parse(raw);
-  if (parsed && typeof parsed.addr === 'string' && typeof parsed.pid === 'number') return parsed as SessionRecord;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.addr === 'string' && typeof parsed.pid === 'number') {
+      return parsed as SessionRecord;
+    }
+  } catch {
+    // A corrupt record is simply not present to callers.
+  }
   return null;
 }
 
@@ -256,7 +262,8 @@ export function readRecord(root: string, addr: string): SessionRecord | null {
   const relay = openRelayRoot(root);
   if (relay === null) return null;
   try {
-    return readRecordFromDirectory(relay, addr);
+    const record = readRecordFromDirectory(relay, addr);
+    return record && record.addr === addr ? record : null;
   } catch (error) {
     rethrowFilesystemError(error);
     return null;
@@ -276,7 +283,15 @@ export function listRecords(root: string): SessionRecord[] {
       if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay record: ${entry.name}`);
       if (!entry.isFile()) continue;
       try {
-        const record = readRecordFromDirectory(relay, entry.name.slice(0, -'.json'.length));
+        const filenameAddr = entry.name.slice(0, -'.json'.length);
+        const record = readRecordFromDirectory(relay, filenameAddr);
+        if (record && record.addr !== filenameAddr) {
+          // Valid-looking forged identities are omitted from listings. Keep a
+          // malformed embedded address visible to the core validator so sweep
+          // can fail closed instead of silently ignoring hostile data.
+          if (!/^[a-f0-9]{12}$/.test(record.addr)) out.push(record);
+          continue;
+        }
         if (record) out.push(record);
       } catch (error) {
         rethrowFilesystemError(error);

@@ -51,6 +51,8 @@ export type StageOutcome =
       ok: false;
       kind: SpawnFailureKind | 'gate_failed' | 'skipped' | 'budget_exceeded';
       error: string;
+      /** Usage is retained even when a stage fails, for budget/accounting. */
+      usage: SpawnUsage;
       durationMs: number;
       attempts: number;
     };
@@ -167,6 +169,7 @@ interface JobFail {
   ok: false;
   kind: SpawnFailureKind | 'gate_failed';
   error: string;
+  usage: SpawnUsage;
   durationMs: number;
   attempts: number;
 }
@@ -206,6 +209,12 @@ function sanitize(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]/g, '-');
 }
 
+/** Keep artifact names unambiguous and prevent stage ids from escaping runDir. */
+function stageArtifactName(stageId: string): string {
+  const safe = /^[a-zA-Z0-9._-]+$/.test(stageId) && stageId !== '.' && stageId !== '..';
+  return safe ? `${stageId}.json` : `stage-${createHash('sha256').update(stageId).digest('hex').slice(0, 24)}.json`;
+}
+
 /**
  * Capture the shared-tree channel: bounded `git diff HEAD` for cwd, '' when
  * not a repo. `git diff HEAD` never lists untracked files, so the handoff
@@ -218,7 +227,7 @@ async function captureTreeDiff(cwd: string): Promise<string> {
     const { stdout: diff } = await execFileAsync('git', ['-C', cwd, 'diff', 'HEAD'], {
       // Well above the 64KB cap so oversized diffs get truncated+marked below
       // instead of erroring out the whole capture.
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: 256 * 1024 * 1024,
     });
     let untracked: string[] = [];
     try {
@@ -262,7 +271,14 @@ function computeSpecHash(stages: WorkflowStage[]): string {
     maxToolCalls: s.maxToolCalls ?? null,
     timeoutMs: s.timeoutMs ?? null,
     prompt: typeof s.prompt === 'string' ? s.prompt : s.prompt.toString(),
-    foreach: s.foreach ? (Array.isArray(s.foreach) ? 'static' : { from: s.foreach.from }) : null,
+    systemPrompt: s.systemPrompt ?? null,
+    outputSchema: s.outputSchema ?? null,
+    foreach:
+      s.foreach === undefined
+        ? null
+        : Array.isArray(s.foreach)
+          ? { kind: 'static', items: s.foreach }
+          : { kind: 'computed', from: s.foreach.from, pick: s.foreach.pick ? s.foreach.pick.toString() : null },
     hasGate: !!s.gate,
     sharesTree: !!s.sharesTree,
     worktree: !!s.worktree,
@@ -286,7 +302,7 @@ function computeSpecHash(stages: WorkflowStage[]): string {
  * re-run when a gate's contract changes.
  */
 function computeStageKeys(stages: WorkflowStage[]): Record<string, string> {
-  const keys: Record<string, string> = {};
+  const keys: Record<string, string> = Object.create(null);
   const byId = new Map<string, number>();
   stages.forEach((stage, index) => byId.set(stage.id, index));
   const visiting = new Set<string>();
@@ -347,25 +363,73 @@ export async function runWorkflow(
   runtime: SubagentRuntime,
   opts: RunWorkflowOptions,
 ): Promise<WorkflowResult> {
-  for (const stage of spec.stages) {
-    if (stage.sharesTree && stage.worktree) {
-      throw new Error(`Workflow stage '${stage.id}' sets both sharesTree and worktree — pick one isolation model.`);
-    }
-  }
   const startedAt = Date.now();
   const runDir =
     opts.runDir ??
     path.join(defaultRunRoot(), `${sanitize(spec.name)}-${new Date().toISOString().replace(/[:.]/g, '-')}`);
   const onProgress = opts.onProgress;
-  const concurrency = spec.concurrency ?? DEFAULT_CONCURRENCY;
-
   const stages = spec.stages;
-  const specHash = computeSpecHash(stages);
-  const stageKeys = computeStageKeys(stages);
+  const outcomes: Record<string, StageOutcome> = Object.create(null);
+
+  // Invalid specs are data, not programmer-facing exceptions. In particular,
+  // a cycle must not reject a workflow that is being persisted/resumed.
+  const invalidResult = (error: string): WorkflowResult => {
+    const seen = new Set<string>();
+    for (let i = 0; i < stages.length; i++) {
+      const id = typeof stages[i]?.id === 'string' ? stages[i]!.id : `stage-${i}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      outcomes[id] = { ok: false, kind: 'skipped', error, usage: zeroUsage(), durationMs: 0, attempts: 0 };
+    }
+    try {
+      fs.mkdirSync(path.join(runDir, 'stages'), { recursive: true });
+      fs.writeFileSync(
+        path.join(runDir, 'status.json'),
+        JSON.stringify(
+          {
+            name: spec.name,
+            startedAt,
+            updatedAt: Date.now(),
+            done: true,
+            ok: false,
+            stages: Object.fromEntries(Object.keys(outcomes).map((id) => [id, { status: 'settled', outcome: outcomes[id] }])),
+          },
+          null,
+          2,
+        ),
+      );
+    } catch {
+      // Invalid input should still never fail on best-effort persistence.
+    }
+    return { ok: false, outcomes, usage: zeroUsage(), runDir };
+  };
+
+  const concurrency = spec.concurrency ?? DEFAULT_CONCURRENCY;
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    return invalidResult(`Invalid workflow concurrency ${JSON.stringify(concurrency)}; expected a positive integer.`);
+  }
+  const ids = new Set<string>();
+  for (const stage of stages) {
+    if (typeof stage.id !== 'string' || stage.id.length === 0) return invalidResult('Workflow stage ids must be non-empty strings.');
+    if (ids.has(stage.id)) return invalidResult(`duplicate stage id '${stage.id}'`);
+    ids.add(stage.id);
+    if (stage.sharesTree && stage.worktree) {
+      return invalidResult(`Workflow stage '${stage.id}' sets both sharesTree and worktree — pick one isolation model.`);
+    }
+  }
+
+  let specHash: string;
+  let stageKeys: Record<string, string>;
+  try {
+    specHash = computeSpecHash(stages);
+    stageKeys = computeStageKeys(stages);
+  } catch (err) {
+    return invalidResult(errorMessage(err));
+  }
+
   const stageById = new Map<string, WorkflowStage>();
   const state = new Map<string, 'pending' | 'running' | 'settled'>();
-  const outcomes: Record<string, StageOutcome> = {};
-  const treeDiffs: Record<string, string> = {};
+  const treeDiffs: Record<string, string> = Object.create(null);
   const stageStartedAt = new Map<string, number>();
   const expectedJobs = new Map<string, number>();
   const itemResults = new Map<string, ItemResult[]>();
@@ -421,7 +485,7 @@ export async function runWorkflow(
     try {
       fs.mkdirSync(path.join(runDir, 'stages'), { recursive: true });
       fs.writeFileSync(
-        path.join(runDir, 'stages', `${sanitize(stageId)}.json`),
+        path.join(runDir, 'stages', stageArtifactName(stageId)),
         JSON.stringify(
           {
             stageId,
@@ -441,7 +505,7 @@ export async function runWorkflow(
   const settle = (stage: WorkflowStage, outcome: StageOutcome): void => {
     state.set(stage.id, 'settled');
     outcomes[stage.id] = outcome;
-    if (outcome.ok) addUsage(totalUsage, outcome.usage);
+    addUsage(totalUsage, outcome.usage);
     emit({
       type: outcome.ok
         ? 'stage_complete'
@@ -524,6 +588,7 @@ export async function runWorkflow(
             ok: false,
             kind: 'gate_failed',
             error: `Gate threw: ${errorMessage(err)}`,
+            usage: { ...usage },
             durationMs: Date.now() - jobStart,
             attempts,
           };
@@ -535,6 +600,7 @@ export async function runWorkflow(
             ok: false,
             kind: 'gate_failed',
             error: `Gate did not pass after ${gateTries} attempt(s). Last feedback: ${feedback}`,
+            usage: { ...usage },
             durationMs: Date.now() - jobStart,
             attempts,
           };
@@ -546,7 +612,14 @@ export async function runWorkflow(
         retriesUsed++;
         continue;
       }
-      return { ok: false, kind: res.kind, error: res.error, durationMs: Date.now() - jobStart, attempts };
+      return {
+        ok: false,
+        kind: res.kind,
+        error: res.error,
+        usage: { ...usage },
+        durationMs: Date.now() - jobStart,
+        attempts,
+      };
     }
   };
 
@@ -555,11 +628,20 @@ export async function runWorkflow(
     const durationMs = Date.now() - (stageStartedAt.get(stage.id) ?? Date.now());
     const attempts = results.reduce((n, r) => n + r.res.attempts, 0);
     const failed = results.find((r) => !r.res.ok);
+    const aggregateUsage = zeroUsage();
+    for (const r of results) addUsage(aggregateUsage, r.res.usage);
 
     let outcome: StageOutcome;
     if (failed && !failed.res.ok) {
       const prefix = stage.foreach ? `item ${failed.index}: ` : '';
-      outcome = { ok: false, kind: failed.res.kind, error: `${prefix}${failed.res.error}`, durationMs, attempts };
+      outcome = {
+        ok: false,
+        kind: failed.res.kind,
+        error: `${prefix}${failed.res.error}`,
+        usage: aggregateUsage,
+        durationMs,
+        attempts,
+      };
     } else {
       const oks = results.filter((r): r is { index: number; res: JobOk } => r.res.ok);
       const usage = zeroUsage();
@@ -606,6 +688,7 @@ export async function runWorkflow(
           ok: false,
           kind: 'crashed',
           error: `engine error: ${errorMessage(err)}`,
+          usage: zeroUsage(),
           durationMs: Date.now() - (stageStartedAt.get(stage.id) ?? Date.now()),
           attempts: 0,
         });
@@ -632,6 +715,7 @@ export async function runWorkflow(
         ok: false,
         kind: 'skipped',
         error: `duplicate stage id '${stage.id}'`,
+        usage: zeroUsage(),
         durationMs: 0,
         attempts: 0,
       };
@@ -705,6 +789,7 @@ export async function runWorkflow(
           ok: false,
           kind: 'skipped',
           error: `unknown dependency '${unknown}'`,
+          usage: zeroUsage(),
           durationMs: 0,
           attempts: 0,
         });
@@ -719,6 +804,7 @@ export async function runWorkflow(
           ok: false,
           kind: 'skipped',
           error: `dependency '${failedDep}' did not succeed`,
+          usage: zeroUsage(),
           durationMs: 0,
           attempts: 0,
         });
@@ -729,6 +815,7 @@ export async function runWorkflow(
           ok: false,
           kind: 'budget_exceeded',
           error: `token budget ${spec.tokenBudget} exceeded`,
+          usage: zeroUsage(),
           durationMs: 0,
           attempts: 0,
         });
@@ -760,6 +847,7 @@ export async function runWorkflow(
             ok: false,
             kind: 'crashed',
             error: `foreach resolution failed: ${errorMessage(err)}`,
+            usage: zeroUsage(),
             durationMs: 0,
             attempts: 0,
           });
@@ -830,6 +918,7 @@ export async function runWorkflow(
                 ok: false,
                 kind: 'skipped',
                 error: 'dependency cycle detected',
+                usage: zeroUsage(),
                 durationMs: 0,
                 attempts: 0,
               });
@@ -852,6 +941,7 @@ export async function runWorkflow(
           ok: false,
           kind: 'crashed',
           error: `engine error: ${errorMessage(err)}`,
+          usage: zeroUsage(),
           durationMs: 0,
           attempts: 0,
         });

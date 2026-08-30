@@ -45,7 +45,9 @@ export class AgentsPanelOverlay implements Component, Focusable {
     private readonly refreshRuns: () => RunArtifact[],
     private readonly close: () => void,
     private readonly cancelLocal: (runId: string) => boolean,
+    private readonly deleteRun: (run: RunArtifact) => Promise<void>,
     private readonly sendMessage: (run: RunArtifact, body: string) => Promise<void>,
+    private readonly openSession: (run: RunArtifact) => Promise<void>,
   ) {
     this.model = new AgentsPanelModel(runs);
     this.timer = setInterval(() => {
@@ -81,10 +83,16 @@ export class AgentsPanelOverlay implements Component, Focusable {
 
     if (this.model.isDetail) {
       if (matchesKey(data, Key.left) || matchesKey(data, Key.escape)) this.model.back();
-      else if (matchesKey(data, 'm')) this.composing = true;
+      else if (matchesKey(data, Key.enter) || matchesKey(data, Key.right)) {
+        const run = this.model.detailRun;
+        if (run?.sessionFile) void this.openSession(run);
+      } else if (matchesKey(data, 'm')) this.composing = true;
       else if (matchesKey(data, 'c')) {
         const run = this.model.detailRun;
         if (run && isActive(run)) this.cancelLocal(run.runId);
+      } else if (matchesKey(data, Key.ctrl('x')) || matchesKey(data, 'd')) {
+        const run = this.model.detailRun;
+        if (run && !isActive(run)) void this.deleteRun(run);
       } else return;
       this.repaint();
       return;
@@ -95,12 +103,15 @@ export class AgentsPanelOverlay implements Component, Focusable {
     else if (matchesKey(data, Key.down)) this.model.move(1);
     else if (matchesKey(data, Key.right)) {
       if (query.length > 0 && this.searchCursor < query.length) this.searchCursor++;
-      else if (query.length === 0) this.model.toggleExpanded();
+      else if (query.length === 0 && !this.model.toggleExpanded()) this.model.openDetail();
     } else if (matchesKey(data, Key.left)) {
       if (query.length > 0) this.searchCursor = Math.max(0, this.searchCursor - 1);
       else if (!this.model.collapseSelected()) this.dismiss();
-    } else if (matchesKey(data, Key.enter)) this.model.openDetail();
-    else if (matchesKey(data, Key.ctrl('o'))) this.model.toggleProgram();
+    } else if (matchesKey(data, Key.enter)) {
+      const run = this.model.selectedRun;
+      if (run?.sessionFile) void this.openSession(run);
+      else this.model.openDetail();
+    } else if (matchesKey(data, Key.ctrl('o'))) this.model.toggleProgram();
     else if (matchesKey(data, Key.escape)) {
       if (query.length > 0) {
         this.model.setQuery('');
@@ -172,13 +183,21 @@ export class AgentsPanelOverlay implements Component, Focusable {
       this.pad(`${this.icon(run)} ${this.theme.bold(run.agent ?? run.namespace)}`, this.theme.fg('dim', age(run)), width),
       truncateToWidth(this.theme.fg('muted', `${run.status}${run.model ? ` · ${run.model}` : ''} · ${run.runId.slice(0, 8)}`), width, '…'),
     ];
+    if (run.taskGroupLabel) lines.push(this.theme.fg('dim', `group: ${run.taskGroupLabel}`));
+    if (run.queueDurationMs !== undefined || run.executionDurationMs !== undefined) {
+      const timing = [
+        run.queueDurationMs !== undefined ? `queued ${Math.round(run.queueDurationMs)}ms` : undefined,
+        run.executionDurationMs !== undefined ? `exec ${Math.round(run.executionDurationMs)}ms` : undefined,
+      ].filter(Boolean).join(' · ');
+      lines.push(this.theme.fg('dim', timing));
+    }
     if (run.promptPreview) lines.push(...wrapTextWithAnsi(run.promptPreview, width));
     lines.push('');
     if (run.error) lines.push(...wrapTextWithAnsi(this.theme.fg('error', `error: ${run.error}`), width));
     const output = run.output?.trim();
     if (output) for (const raw of output.split('\n')) lines.push(...wrapTextWithAnsi(raw, width));
     else lines.push(this.theme.fg('dim', isActive(run) ? '(running)' : '(no output recorded)'));
-    lines.push('', this.theme.fg('dim', 'Left/Esc back · m message · c cancel active run'));
+    lines.push('', this.theme.fg('dim', 'Left/Esc back · m message · c cancel · Ctrl+X delete finished run'));
     return lines;
   }
 

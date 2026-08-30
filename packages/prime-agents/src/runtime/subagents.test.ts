@@ -124,6 +124,12 @@ describe('sweepRunArtifacts', () => {
 });
 
 describe('worktree primitives', () => {
+  it('rejects worktree ids that could escape the managed root', () => {
+    const repo = gitRepo();
+    expect(addWorktree(repo, '../escape')).toMatchObject({ error: expect.any(String) });
+    expect(addWorktree(repo, 'nested/escape')).toMatchObject({ error: expect.any(String) });
+  });
+
   it('findRepoRoot finds the toplevel and returns null outside a repo', () => {
     const repo = gitRepo();
     expect(findRepoRoot(path.join(repo))).toBe(fs.realpathSync(repo));

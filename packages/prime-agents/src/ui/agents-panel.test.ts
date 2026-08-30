@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { RunArtifact } from '../runtime/subagents.js';
 import { agentGroup, AgentsPanelModel, buildAgentRows } from './agents-panel.js';
+import { AgentsPanelOverlay } from './agents-panel-ui.js';
 
 function run(runId: string, status: RunArtifact['status'], extra: Partial<RunArtifact> = {}): RunArtifact {
   return { runId, namespace: 'test', status, promptPreview: runId, startedAt: 1, ...extra };
@@ -69,6 +70,33 @@ describe('agents panel model', () => {
     expect(model.collapseSelected()).toBe(true);
   });
 
+  it('nests logical dispatch groups and their task runs', () => {
+    const rows = buildAgentRows([
+      run('group:task2', 'running', {
+        runKind: 'group', taskGroupId: 'task2', taskGroupLabel: 'Task 2',
+      }),
+      run('child-1', 'running', {
+        taskGroupId: 'task2', taskGroupLabel: 'Task 2', agent: 'child-1',
+      }),
+    ]);
+    const agents = rows.filter((row) => row.kind === 'agent');
+    expect(agents.map((row) => [row.key, row.depth])).toEqual([
+      ['group:task2', 0],
+      // Collapsed groups show their child count but not children initially.
+    ]);
+    const expanded = buildAgentRows(
+      [
+        run('group:task2', 'running', { runKind: 'group', taskGroupId: 'task2', taskGroupLabel: 'Task 2' }),
+        run('child-1', 'running', { taskGroupId: 'task2', taskGroupLabel: 'Task 2', agent: 'child-1' }),
+      ],
+      new Set(['group:task2']),
+    ).filter((row) => row.kind === 'agent');
+    expect(expanded.map((row) => [row.key, row.depth])).toEqual([
+      ['group:task2', 0],
+      ['child-1', 1],
+    ]);
+  });
+
   it('searches child metadata while retaining its parent hierarchy', () => {
     const model = new AgentsPanelModel([
       run('parent', 'running', { sessionFile: '/sessions/parent.jsonl', promptPreview: 'main task' }),
@@ -76,5 +104,26 @@ describe('agents panel model', () => {
     ]);
     model.setQuery('needle');
     expect(model.agentRows.map((row) => row.key)).toEqual(['parent', 'child']);
+  });
+});
+
+
+describe('agents panel activation', () => {
+  it('resumes a session row on Enter', () => {
+    let opened = 0;
+    const tui = { terminal: { rows: 20 }, requestRender: () => undefined } as any;
+    const theme = {
+      fg: (_name: string, text: string) => text,
+      bold: (text: string) => text,
+      bg: (_name: string, text: string) => text,
+    } as any;
+    const runWithSession = run('saved', 'completed', { sessionFile: '/sessions/saved.jsonl' });
+    const overlay = new AgentsPanelOverlay(
+      [runWithSession], tui, theme, () => [runWithSession], () => undefined,
+      () => false, async () => undefined, async () => undefined, async () => { opened++; },
+    );
+    overlay.handleInput('\r');
+    overlay.stop();
+    expect(opened).toBe(1);
   });
 });

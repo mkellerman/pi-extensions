@@ -148,6 +148,10 @@ export interface SpawnOptions {
   worktree?: boolean;
   /** Owning pi session file used to group the run in operational fleet views. */
   ownerSession?: string;
+  /** Logical dispatch group metadata, when the parent used grouped tasks. */
+  taskGroupId?: string;
+  parentTaskGroupId?: string;
+  taskGroupLabel?: string;
   /**
    * Owning pi session file path. When set, the run is ALSO persisted as a
    * standard pi session JSONL via the real `SessionManager` into the default
@@ -210,9 +214,20 @@ export interface RunRecord {
   promptPreview: string;
   /** Full child program/prompt, bounded when persisted for Ctrl+O inspection. */
   program?: string | undefined;
+  /** Creation/queue admission time retained for backwards compatibility. */
   startedAt: number;
+  /** Explicit queue and execution timing for capacity diagnostics. */
+  queuedAt?: number | undefined;
+  runningAt?: number | undefined;
+  queueDurationMs?: number | undefined;
+  executionDurationMs?: number | undefined;
   endedAt?: number | undefined;
   usage?: SpawnUsage | undefined;
+  /** Logical dispatch grouping; group records are synthesized by the UI layer. */
+  taskGroupId?: string | undefined;
+  parentTaskGroupId?: string | undefined;
+  taskGroupLabel?: string | undefined;
+  runKind?: 'run' | 'group' | undefined;
   error?: string | undefined;
   /** Host pi process id — reaping distinguishes ghosts from live runs. */
   hostPid?: number | undefined;
@@ -265,22 +280,40 @@ export const ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 // Cross-extension stacking is bounded by the per-runtime limit.
 const GLOBAL_MAX_CHILDREN = 8;
 let globalActive = 0;
-const globalWaiters: Array<() => void> = [];
+type SlotWaiter = { resolve: (acquired: boolean) => void; signal?: AbortSignal; onAbort?: () => void };
+const globalWaiters: SlotWaiter[] = [];
 
-function acquireGlobal(): Promise<void> {
+function acquireGlobal(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
   if (globalActive < GLOBAL_MAX_CHILDREN) {
     globalActive++;
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
-  return new Promise<void>((resolve) => globalWaiters.push(resolve));
+  return new Promise<boolean>((resolve) => {
+    const waiter: SlotWaiter = { resolve, signal };
+    const cancel = () => {
+      const index = globalWaiters.indexOf(waiter);
+      if (index >= 0) globalWaiters.splice(index, 1);
+      resolve(false);
+    };
+    waiter.onAbort = cancel;
+    if (signal) signal.addEventListener('abort', cancel, { once: true });
+    globalWaiters.push(waiter);
+  });
 }
 
 function releaseGlobal(): void {
-  globalActive--;
-  const next = globalWaiters.shift();
-  if (next) {
+  globalActive = Math.max(0, globalActive - 1);
+  while (globalWaiters.length > 0) {
+    const next = globalWaiters.shift()!;
+    if (next.signal?.aborted) {
+      next.resolve(false);
+      continue;
+    }
+    if (next.onAbort && next.signal) next.signal.removeEventListener('abort', next.onAbort);
     globalActive++;
-    next();
+    next.resolve(true);
+    return;
   }
 }
 
@@ -298,9 +331,12 @@ function fail(runId: string, kind: SpawnFailureKind, error: string, startedAt: n
 
 /** Mark a run record failed from an early (pre-spawn) failure result. */
 function markFailed(record: RunRecord, result: SpawnFailure): SpawnFailure {
-  record.status = 'failed';
+  record.status = result.kind === 'aborted' ? 'aborted' : 'failed';
   record.endedAt = Date.now();
+  if (record.runningAt !== undefined) record.executionDurationMs = record.endedAt - record.runningAt;
+  else record.queueDurationMs = record.endedAt - (record.queuedAt ?? record.startedAt);
   record.error = result.error;
+  record.usage = result.usage;
   return result;
 }
 
@@ -436,7 +472,8 @@ export function resolveContainedAgentResource(
   name: string,
   leaf: string,
 ): string | null {
-  if (typeof name !== 'string' || name.length === 0) return null;
+  if (kind !== 'extensions' && kind !== 'skills') return null;
+  if (typeof name !== 'string' || name.length === 0 || name.includes('\0')) return null;
   if (name.includes('/') || name.includes('\\') || name === '..' || name === '.') return null;
   const baseDir = path.join(getAgentDir(), kind);
   const resolved = path.resolve(baseDir, name, leaf);
@@ -542,7 +579,8 @@ export function sweepRunArtifacts(
       const isGhost =
         (record.status === 'running' || record.status === 'queued') &&
         typeof record.hostPid === 'number' &&
-        record.hostPid !== process.pid;
+        record.hostPid !== process.pid &&
+        !isPidLive(record.hostPid);
       if (isGhost) {
         try {
           // A ghost run's host died before runChild could clean up — remove
@@ -579,6 +617,17 @@ export function sweepRunArtifacts(
   return { deleted, reaped };
 }
 
+function isPidLive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists but is not signalable by this user.
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 let sweptThisProcess = false;
 /** Run sweepRunArtifacts once per host process (each extension loads its own copy; cheap and idempotent). */
 export function sweepRunArtifactsOnce(rootDir: string): void {
@@ -606,7 +655,7 @@ export function createSubagentRuntime(options: {
 
   const runs: RunRecord[] = [];
   let active = 0;
-  const waiters: Array<() => void> = [];
+  const waiters: SlotWaiter[] = [];
   let modelRuntimePromise: Promise<ModelRuntime> | undefined;
 
   function modelRuntime(): Promise<ModelRuntime> {
@@ -614,22 +663,37 @@ export function createSubagentRuntime(options: {
     return modelRuntimePromise;
   }
 
-  function acquire(): Promise<void> {
+  function acquire(signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return Promise.resolve(false);
     if (active < maxConcurrent) {
       active++;
-      return Promise.resolve();
+      return Promise.resolve(true);
     }
-    return new Promise<void>((resolve) => waiters.push(resolve));
+    return new Promise<boolean>((resolve) => {
+      const waiter: SlotWaiter = { resolve, signal };
+      const cancel = () => {
+        const index = waiters.indexOf(waiter);
+        if (index >= 0) waiters.splice(index, 1);
+        resolve(false);
+      };
+      waiter.onAbort = cancel;
+      if (signal) signal.addEventListener('abort', cancel, { once: true });
+      waiters.push(waiter);
+    });
   }
 
   function release(): void {
-    active--;
-    if (active < maxConcurrent) {
-      const next = waiters.shift();
-      if (next) {
-        active++;
-        next();
+    active = Math.max(0, active - 1);
+    while (waiters.length > 0 && active < maxConcurrent) {
+      const next = waiters.shift()!;
+      if (next.signal?.aborted) {
+        next.resolve(false);
+        continue;
       }
+      if (next.onAbort && next.signal) next.signal.removeEventListener('abort', next.onAbort);
+      active++;
+      next.resolve(true);
+      return;
     }
   }
 
@@ -661,7 +725,13 @@ export function createSubagentRuntime(options: {
 
   function spawnDetached(opts: SpawnOptions): { runId: string; done: Promise<SpawnResult> } {
     const runId = randomUUID();
-    return { runId, done: spawnChild(runId, opts) };
+    const startedAt = Date.now();
+    // Keep the public promise non-rejecting even for malformed foreign input
+    // that fails before a run record can be initialized.
+    const done = spawnChild(runId, opts).catch((err): SpawnResult => ({
+      ...fail(runId, 'crashed', err instanceof Error ? err.message : String(err), startedAt),
+    }));
+    return { runId, done };
   }
 
   async function spawnChild(runId: string, opts: SpawnOptions): Promise<SpawnResult> {
@@ -673,17 +743,29 @@ export function createSubagentRuntime(options: {
       promptPreview: opts.prompt.replace(/\s+/g, ' ').trim().slice(0, 80),
       program: opts.prompt.slice(0, 16 * 1024),
       startedAt,
+      queuedAt: startedAt,
+      // Persist the host before waiting for a slot. A host that dies while a
+      // run is queued must be distinguishable from an old pre-hardening record.
+      hostPid: process.pid,
     };
     if (opts.agent) record.agent = opts.agent;
     if (opts.model) record.model = opts.model;
     const ownerSession = opts.ownerSession ?? opts.parentSession;
     if (ownerSession) record.ownerSession = ownerSession;
+    if (opts.taskGroupId) record.taskGroupId = opts.taskGroupId;
+    if (opts.parentTaskGroupId) record.parentTaskGroupId = opts.parentTaskGroupId;
+    if (opts.taskGroupLabel) record.taskGroupLabel = opts.taskGroupLabel;
     recordRun(record);
+
+    const finishEarly = (result: SpawnFailure): SpawnFailure => {
+      markFailed(record, result);
+      persist(record, result.text);
+      return result;
+    };
 
     // Ecosystem recursion guard — honored, not namespaced. See header.
     if (process.env.PI_SUBAGENT_DEPTH || process.env.PI_SUBAGENT_CHILD) {
-      return markFailed(
-        record,
+      return finishEarly(
         fail(
           runId,
           'crashed',
@@ -697,8 +779,7 @@ export function createSubagentRuntime(options: {
       opts.thinkingLevel !== undefined &&
       !THINKING_LEVELS.includes(opts.thinkingLevel as (typeof THINKING_LEVELS)[number])
     ) {
-      return markFailed(
-        record,
+      return finishEarly(
         fail(
           runId,
           'crashed',
@@ -708,16 +789,39 @@ export function createSubagentRuntime(options: {
       );
     }
 
-    await acquire();
-    await acquireGlobal();
-    record.status = 'running';
-    record.hostPid = process.pid;
-    persist(record);
+    let acquired = false;
+    let globalAcquired = false;
     try {
+      acquired = await acquire(opts.signal);
+      if (!acquired) {
+        return finishEarly(fail(runId, 'aborted', 'Aborted while waiting for a spawn slot', startedAt));
+      }
+      globalAcquired = await acquireGlobal(opts.signal);
+      if (!globalAcquired) {
+        return finishEarly(fail(runId, 'aborted', 'Aborted while waiting for the global spawn slot', startedAt));
+      }
+      record.status = 'running';
+      record.runningAt = Date.now();
+      record.queueDurationMs = record.runningAt - (record.queuedAt ?? record.startedAt);
+      // Keep this assignment even though it is set at queue time: it documents
+      // the live ownership boundary in the persisted artifact.
+      record.hostPid = process.pid;
+      persist(record);
       return await runChild(runId, opts, startedAt, record);
+    } catch (err) {
+      // runChild is deliberately defensive, but this outer boundary is the
+      // final no-rejection guarantee. Also clean a worktree created before an
+      // SDK/loader failure could be converted into a typed result.
+      if (record.worktree?.path) {
+        removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
+        record.worktree = undefined;
+      }
+      return finishEarly(
+        fail(runId, 'crashed', err instanceof Error ? err.message : String(err), startedAt),
+      );
     } finally {
-      release();
-      releaseGlobal();
+      if (globalAcquired) releaseGlobal();
+      if (acquired) release();
     }
   }
 
@@ -727,7 +831,16 @@ export function createSubagentRuntime(options: {
     startedAt: number,
     record: RunRecord,
   ): Promise<SpawnResult> {
-    let cwd = opts.cwd ?? process.cwd();
+    const finishEarly = (result: SpawnFailure): SpawnFailure => {
+      if (record.worktree?.path) {
+        removeWorktree(record.worktree.repoRoot ?? null, record.worktree.path);
+        record.worktree = undefined;
+      }
+      markFailed(record, result);
+      persist(record, result.text);
+      return result;
+    };
+    let cwd = path.resolve(opts.cwd ?? process.cwd());
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
     // Worktree isolation: the child writes into a detached worktree, never
@@ -736,17 +849,25 @@ export function createSubagentRuntime(options: {
     if (opts.worktree) {
       const repoRoot = findRepoRoot(cwd);
       if (!repoRoot) {
-        return markFailed(
-          record,
+        return finishEarly(
           fail(runId, 'crashed', `worktree requested but ${cwd} is not inside a git repository`, startedAt),
         );
       }
       const added = addWorktree(repoRoot, runId);
       if ('error' in added) {
-        return markFailed(record, fail(runId, 'crashed', `worktree setup failed: ${added.error}`, startedAt));
+        return finishEarly(fail(runId, 'crashed', `worktree setup failed: ${added.error}`, startedAt));
       }
       record.worktree = { path: added.path, repoRoot };
-      cwd = added.path;
+      // Preserve a nested caller cwd inside the isolated worktree. Starting
+      // every child at the worktree root breaks tools that expect project
+      // configuration relative to a subdirectory.
+      const relativeCwd = path.relative(repoRoot, cwd);
+      if (path.isAbsolute(relativeCwd) || relativeCwd === '..' || relativeCwd.startsWith(`..${path.sep}`)) {
+        removeWorktree(repoRoot, added.path);
+        record.worktree = undefined;
+        return finishEarly(fail(runId, 'crashed', `worktree cwd escaped repository root: ${cwd}`, startedAt));
+      }
+      cwd = relativeCwd && relativeCwd !== '.' ? path.join(added.path, relativeCwd) : added.path;
     }
 
     // Supervisor channel: a closure tool, not a protocol.
@@ -789,7 +910,7 @@ export function createSubagentRuntime(options: {
     if (opts.model !== undefined) {
       const resolved = resolveCliModel({ cliModel: opts.model, modelRuntime: runtime });
       if (resolved.error || !resolved.model) {
-        return markFailed(record, fail(runId, 'crashed', resolved.error ?? `Unknown model: ${opts.model}`, startedAt));
+        return finishEarly(fail(runId, 'crashed', resolved.error ?? `Unknown model: ${opts.model}`, startedAt));
       }
       model = resolved.model;
       thinkingLevel ??= resolved.thinkingLevel;
@@ -837,7 +958,14 @@ export function createSubagentRuntime(options: {
     const abortOnce = (reason: string) => {
       if (abortReason !== undefined) return;
       abortReason = reason;
-      void session.abort();
+      try {
+        const pending = session.abort();
+        if (pending && typeof (pending as Promise<unknown>).catch === 'function') {
+          void (pending as Promise<unknown>).catch(() => undefined);
+        }
+      } catch {
+        // An abort failure is still represented by the typed aborted result.
+      }
     };
     const onSignalAbort = () => abortOnce('Aborted by caller');
     if (opts.signal) {
@@ -943,8 +1071,11 @@ export function createSubagentRuntime(options: {
       }
     }
 
-    const durationMs = Date.now() - startedAt;
-    record.endedAt = Date.now();
+    const endedAt = Date.now();
+    const durationMs = endedAt - startedAt;
+    record.endedAt = endedAt;
+    if (record.runningAt !== undefined) record.executionDurationMs = endedAt - record.runningAt;
+    else record.queueDurationMs = endedAt - (record.queuedAt ?? startedAt);
     record.usage = usage;
     if (transcript.length > 0) record.transcript = [...transcript];
 
@@ -1031,11 +1162,15 @@ export function createSubagentRuntime(options: {
     activeCount: () => active,
     setMaxConcurrent: (value: number) => {
       maxConcurrent = Math.max(1, Math.floor(value));
-      while (active < maxConcurrent) {
-        const next = waiters.shift();
-        if (!next) break;
+      while (active < maxConcurrent && waiters.length > 0) {
+        const next = waiters.shift()!;
+        if (next.signal?.aborted) {
+          next.resolve(false);
+          continue;
+        }
+        if (next.onAbort && next.signal) next.signal.removeEventListener('abort', next.onAbort);
         active++;
-        next();
+        next.resolve(true);
       }
     },
   };

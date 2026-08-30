@@ -39,6 +39,14 @@ afterEach(() => {
 });
 
 describe('/core filesystem boundary', () => {
+  it('enforces the body cap at the core transport boundary', () => {
+    const base = fixture();
+    const root = path.join(base, 'relay');
+    const addr = core.deriveAddr('/receiver', 'session');
+    expect(() => core.deposit(root, addr, letter({ body: 'x'.repeat(core.MAX_BODY_CHARS + 1) }))).toThrow(/characters/);
+    expect(fs.existsSync(root)).toBe(false);
+  });
+
   it('rejects traversal in every address-bearing operation', async () => {
     const base = fixture();
     const root = path.join(base, 'relay');
@@ -108,6 +116,12 @@ describe('/core filesystem boundary', () => {
 
     expect(fs.realpathSync.native(root)).toBe(path.join(canonicalBase, 'relay'));
     expect(core.drain(root, addr)).toEqual([validLetter]);
+  });
+
+  it('rejects protected directories as relay roots', () => {
+    const addr = core.deriveAddr('/receiver', 'protected-root-test');
+    expect(() => core.deposit('/tmp', addr, letter())).toThrow(/protected|root/i);
+    expect(() => core.deposit(os.homedir(), addr, letter())).toThrow(/protected|root/i);
   });
 
   it('rejects symlinked roots and user-controlled symlinked ancestor components', () => {

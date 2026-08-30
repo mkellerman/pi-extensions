@@ -43,6 +43,36 @@ export const MAX_BODY_CHARS = 32 * 1024;
 const MESSAGE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const INBOX_FILE_TOKEN_PATTERN = /^(0|[1-9][0-9]*)-([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})\.json$/;
 const INBOX_CLAIM_TOKEN_PATTERN = /^[a-f0-9]{32}$/;
+const LETTER_KINDS: readonly LetterKind[] = ['message', 'ask', 'reply', 'cancel'];
+
+/** Validate the transport shape before it can be persisted or delivered. */
+function isMailboxLetter(value: unknown): value is Letter {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const letter = value as Partial<Letter>;
+  if (
+    typeof letter.id !== 'string' ||
+    !MESSAGE_ID_PATTERN.test(letter.id) ||
+    typeof letter.from !== 'object' ||
+    letter.from === null ||
+    Array.isArray(letter.from) ||
+    typeof letter.from.addr !== 'string' ||
+    typeof letter.from.name !== 'string' ||
+    typeof letter.from.cwd !== 'string' ||
+    typeof letter.kind !== 'string' ||
+    !LETTER_KINDS.includes(letter.kind as LetterKind) ||
+    typeof letter.body !== 'string' ||
+    letter.body.length > MAX_BODY_CHARS ||
+    !Number.isSafeInteger(letter.ts) ||
+    (letter.ts as number) < 0
+  ) {
+    return false;
+  }
+  return letter.replyTo === undefined || (typeof letter.replyTo === 'string' && MESSAGE_ID_PATTERN.test(letter.replyTo));
+}
+
+function assertMailboxLetter(letter: Letter): void {
+  if (!isMailboxLetter(letter)) throw new TypeError('Invalid relay letter');
+}
 
 function letterFileName(letter: Letter): string {
   if (!MESSAGE_ID_PATTERN.test(letter.id)) throw new TypeError(`Invalid relay message id: ${letter.id}`);
@@ -76,6 +106,7 @@ function assertInboxFileToken(fileToken: string): void {
 /** Atomic deposit: write to a random exclusive tmp sibling, then rename into place. */
 export function deposit(root: string, toAddr: string, letter: Letter): void {
   assertPathSegment(toAddr, 'relay address');
+  assertMailboxLetter(letter);
   const relay = openRelayRoot(root, true)!;
   try {
     // Refuse an unsafe audit target before committing the atomic letter; this
@@ -120,15 +151,7 @@ export function drain(root: string, addr: string): Letter[] {
     const inbox = relay.openDirectory(`${addr}.inbox`);
     if (inbox === null) return [];
     try {
-      const names = inbox
-        .readDirectory()
-        .filter((entry) => {
-          if (!entry.name.endsWith('.json')) return false;
-          if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay letter: ${entry.name}`);
-          return entry.isFile();
-        })
-        .map((entry) => entry.name)
-        .sort();
+      const names = inboxFileTokens(inbox);
       const out: Letter[] = [];
       for (const name of names) {
         let raw: string | null;
@@ -146,10 +169,16 @@ export function drain(root: string, addr: string): Letter[] {
           continue;
         }
         try {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed.id === 'string' && typeof parsed.body === 'string') out.push(parsed as Letter);
+          const parsed: unknown = JSON.parse(raw);
+          const expected = inboxFileTokenParts(name)!;
+          // A valid JSON object is not necessarily a relay letter. In
+          // particular, require the filename and record identities to agree;
+          // otherwise an attacker can make one letter appear under another id.
+          if (isMailboxLetter(parsed) && parsed.id === expected.id && parsed.ts === expected.ts) {
+            out.push(parsed);
+          }
         } catch {
-          // corrupt letter — discarded, cannot fail future drains
+          // corrupt/malformed letter — discarded, cannot fail future drains
         }
       }
       return out;
@@ -172,11 +201,7 @@ export function unreadCount(root: string, addr: string): number {
     const inbox = relay.openDirectory(`${addr}.inbox`);
     if (inbox === null) return 0;
     try {
-      return inbox.readDirectory().filter((entry) => {
-        if (!entry.name.endsWith('.json')) return false;
-        if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay letter: ${entry.name}`);
-        return entry.isFile();
-      }).length;
+      return inboxFileTokens(inbox).length;
     } finally {
       inbox.close();
     }
@@ -236,16 +261,30 @@ function claimsDirectoryName(addr: string): string {
   return `${addr}.claims`;
 }
 
+/**
+ * Return only durable inbox tokens. Invalid regular JSON entries are stale
+ * debris (usually from an interrupted/old writer), so remove them while the
+ * directory is already open instead of letting them block claims forever.
+ */
 function inboxFileTokens(directory: RelayDirectoryHandle): string[] {
-  return directory
-    .readDirectory()
-    .filter((entry) => {
-      if (inboxFileTokenParts(entry.name) === null) return false;
-      if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked claimed letter: ${entry.name}`);
-      return entry.isFile();
-    })
-    .map((entry) => entry.name)
-    .sort();
+  const tokens: string[] = [];
+  for (const entry of directory.readDirectory()) {
+    if (entry.isSymbolicLink()) {
+      // Check symlinks before token parsing: an attacker must never be able to
+      // hide a link behind an otherwise-ignored filename.
+      if (entry.name.endsWith('.json') || inboxFileTokenParts(entry.name) !== null) {
+        throw new RelayFilesystemError(`Refusing symlinked claimed letter: ${entry.name}`);
+      }
+      continue;
+    }
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    if (inboxFileTokenParts(entry.name) === null) {
+      directory.unlinkFile(entry.name);
+      continue;
+    }
+    tokens.push(entry.name);
+  }
+  return tokens.sort();
 }
 
 /** Atomically detach the current non-empty inbox and return its durable tokens. */
@@ -345,13 +384,7 @@ export function readClaimedLetter(root: string, addr: string, claimToken: string
         const raw = claim.readFile(fileToken);
         if (raw === null) return null;
         const parsed = JSON.parse(raw) as Letter;
-        if (
-          parsed === null ||
-          typeof parsed !== 'object' ||
-          parsed.id !== expected.id ||
-          parsed.ts !== expected.ts ||
-          typeof parsed.body !== 'string'
-        ) {
+        if (!isMailboxLetter(parsed) || parsed.id !== expected.id || parsed.ts !== expected.ts) {
           return null;
         }
         return parsed;
@@ -477,7 +510,9 @@ export async function awaitReceipt(
 ): Promise<'delivered' | 'queued'> {
   assertPathSegment(toAddr, 'relay address');
   const relay = openRelayRoot(root);
-  if (relay === null) return 'delivered';
+  // No relay root is not evidence of consumption. A concurrent sweep or a
+  // failed destination setup can remove it, so remain conservative.
+  if (relay === null) return 'queued';
   try {
     const fileName = letterFileName(letter);
     const deadline = Date.now() + timeoutMs;
@@ -504,11 +539,13 @@ export interface OutAsk {
 }
 
 function askFileName(askId: string): string {
+  if (!MESSAGE_ID_PATTERN.test(askId)) throw new TypeError(`Invalid relay ask id: ${askId}`);
   assertPathSegment(askId, 'relay ask id');
   return `${askId}.json`;
 }
 
 function outAskFileName(askId: string): string {
+  if (!MESSAGE_ID_PATTERN.test(askId)) throw new TypeError(`Invalid relay ask id: ${askId}`);
   assertPathSegment(askId, 'relay ask id');
   return `out-${askId}.json`;
 }
@@ -529,10 +566,24 @@ function writeAskJson(root: string, addr: string, fileName: string, value: unkno
 }
 
 export function trackIncomingAsk(root: string, addr: string, letter: Letter): void {
+  assertMailboxLetter(letter);
+  if (letter.kind !== 'ask') throw new TypeError('Relay incoming ask must have kind ask');
   writeAskJson(root, addr, askFileName(letter.id), letter);
 }
 
 export function trackOutgoingAsk(root: string, addr: string, out: OutAsk): void {
+  if (
+    typeof out !== 'object' ||
+    out === null ||
+    !MESSAGE_ID_PATTERN.test(out.askId) ||
+    typeof out.toAddr !== 'string' ||
+    typeof out.body !== 'string' ||
+    out.body.length > MAX_BODY_CHARS ||
+    !Number.isSafeInteger(out.ts) ||
+    out.ts < 0
+  ) {
+    throw new TypeError('Invalid relay outgoing ask');
+  }
   writeAskJson(root, addr, outAskFileName(out.askId), out);
 }
 
@@ -545,7 +596,14 @@ function readAskFile(root: string, addr: string, fileName: string): unknown | nu
     if (asks === null) return null;
     try {
       const raw = asks.readFile(fileName);
-      return raw === null ? null : JSON.parse(raw);
+      if (raw === null) return null;
+      try {
+        return JSON.parse(raw) as unknown;
+      } catch {
+        // A malformed ask is an absent ask, not an exception that can abort
+        // processing of the remaining mailbox.
+        return null;
+      }
     } finally {
       asks.close();
     }
@@ -559,12 +617,24 @@ function readAskFile(root: string, addr: string, fileName: string): unknown | nu
 
 export function readIncomingAsk(root: string, addr: string, askId: string): Letter | null {
   const parsed = readAskFile(root, addr, askFileName(askId));
-  return parsed && typeof (parsed as Letter).id === 'string' ? (parsed as Letter) : null;
+  return parsed && isMailboxLetter(parsed) && parsed.kind === 'ask' && parsed.id === askId ? parsed : null;
 }
 
 export function readOutgoingAsk(root: string, addr: string, askId: string): OutAsk | null {
   const parsed = readAskFile(root, addr, outAskFileName(askId));
-  return parsed && typeof (parsed as OutAsk).toAddr === 'string' ? (parsed as OutAsk) : null;
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+  const out = parsed as Partial<OutAsk>;
+  return (
+    typeof out.askId === 'string' &&
+    out.askId === askId &&
+    typeof out.toAddr === 'string' &&
+    typeof out.body === 'string' &&
+    out.body.length <= MAX_BODY_CHARS &&
+    Number.isSafeInteger(out.ts) &&
+    (out.ts as number) >= 0
+      ? (out as OutAsk)
+      : null
+  );
 }
 
 /** Remove both sides of an ask id (incoming and/or outgoing). Idempotent. */
@@ -653,29 +723,37 @@ export function appendAudit(root: string, record: AuditRecord): void {
 
 /** Read the last `limit` audit entries (oldest-first within that tail). */
 export function readAudit(root: string, limit = 50): AuditRecord[] {
+  if (!Number.isFinite(limit) || limit <= 0) return [];
   const relay = openRelayRoot(root);
   if (relay === null) return [];
-  let raw: string | null;
+  const rawLogs: string[] = [];
   try {
-    raw = relay.readFile('audit.log');
+    // Rotation keeps one previous generation. Read it first so the returned
+    // tail remains chronological across the boundary. Both reads are
+    // descriptor-relative and O_NOFOLLOW through RelayDirectoryHandle.
+    for (const fileName of ['audit.log.1', 'audit.log']) {
+      const raw = relay.readFile(fileName);
+      if (raw !== null) rawLogs.push(raw);
+    }
   } catch (error) {
     rethrowFilesystemError(error);
     return [];
   } finally {
     relay.close();
   }
-  if (raw === null) return [];
   const out: AuditRecord[] = [];
-  for (const line of raw.split('\n')) {
-    if (line.length === 0) continue;
-    try {
-      const parsed = JSON.parse(line);
-      if (parsed && typeof parsed.ts === 'number' && typeof parsed.event === 'string') out.push(parsed as AuditRecord);
-    } catch {
-      // skip corrupt line — append-only, never fatal
+  for (const raw of rawLogs) {
+    for (const line of raw.split('\n')) {
+      if (line.length === 0) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed.ts === 'number' && typeof parsed.event === 'string') out.push(parsed as AuditRecord);
+      } catch {
+        // skip corrupt line — append-only, never fatal
+      }
     }
   }
-  return out.slice(-limit);
+  return out.slice(-Math.floor(limit));
 }
 
 /** Resolve a pending ask by explicit replyTo id or unique prefix. No inference. */
@@ -698,7 +776,8 @@ export function pendingAsks(root: string, addr: string): Letter[] {
         .filter((entry) => {
           if (!entry.name.endsWith('.json') || entry.name.startsWith('out-')) return false;
           if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay ask: ${entry.name}`);
-          return entry.isFile();
+          const askId = entry.name.slice(0, -'.json'.length);
+          return entry.isFile() && MESSAGE_ID_PATTERN.test(askId);
         })
         .map((entry) => entry.name)
         .sort();
@@ -707,8 +786,9 @@ export function pendingAsks(root: string, addr: string): Letter[] {
         try {
           const raw = asks.readFile(name);
           if (raw === null) continue;
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed.id === 'string') out.push(parsed as Letter);
+          const parsed: unknown = JSON.parse(raw);
+          const askId = name.slice(0, -'.json'.length);
+          if (isMailboxLetter(parsed) && parsed.kind === 'ask' && parsed.id === askId) out.push(parsed);
         } catch (error) {
           rethrowFilesystemError(error);
           // skip corrupt entry
@@ -740,7 +820,8 @@ export function outgoingAskIds(root: string, addr: string): string[] {
         .filter((entry) => {
           if (!entry.name.startsWith('out-') || !entry.name.endsWith('.json')) return false;
           if (entry.isSymbolicLink()) throw new RelayFilesystemError(`Refusing symlinked relay ask: ${entry.name}`);
-          return entry.isFile();
+          const askId = entry.name.slice('out-'.length, -'.json'.length);
+          return entry.isFile() && MESSAGE_ID_PATTERN.test(askId);
         })
         .map((entry) => entry.name.slice('out-'.length, -'.json'.length));
     } finally {

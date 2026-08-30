@@ -31,7 +31,7 @@ describe('agents config', () => {
 
   it('persists the selected maximum parallel agent count', () => {
     const dir = tempDir();
-    saveAgentsConfig({ maxParallelAgents: 6 }, dir);
-    expect(loadAgentsConfig(dir)).toEqual({ maxParallelAgents: 6 });
+    saveAgentsConfig({ maxParallelAgents: 7 }, dir);
+    expect(loadAgentsConfig(dir)).toEqual({ maxParallelAgents: 7 });
   });
 });

@@ -338,6 +338,33 @@ describe('mailbox', () => {
     // "resume": drain-on-start
     expect(drain(root, addr).map((l) => l.body)).toEqual(['while you were out']);
   });
+
+  it('cleans invalid inbox filename tokens and rejects filename identity mismatches', () => {
+    const root = tmpRoot();
+    const addr = 'inbox0000006';
+    const dir = path.join(root, `${addr}.inbox`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'not-a-token.json'), '{}');
+    fs.writeFileSync(path.join(dir, '1000-right-id.json'), JSON.stringify(letter({ id: 'right-id', ts: 1000 })));
+    fs.writeFileSync(path.join(dir, '1000-wrong-id.json'), JSON.stringify(letter({ id: 'other-id', ts: 1000 })));
+
+    expect(unreadCount(root, addr)).toBe(2);
+    expect(fs.existsSync(path.join(dir, 'not-a-token.json'))).toBe(false);
+    expect(drain(root, addr).map((entry) => entry.id)).toEqual(['right-id']);
+    expect(fs.existsSync(path.join(dir, '1000-wrong-id.json'))).toBe(false);
+  });
+
+  it('treats malformed and mismatched asks as absent', () => {
+    const root = tmpRoot();
+    const addr = 'asks0000002';
+    const asks = path.join(root, `${addr}.asks`);
+    fs.mkdirSync(asks, { recursive: true });
+    fs.writeFileSync(path.join(asks, 'bad.json'), '{not json');
+    fs.writeFileSync(path.join(asks, 'mismatch.json'), JSON.stringify(letter({ id: 'different', kind: 'ask' })));
+    expect(readIncomingAsk(root, addr, 'bad')).toBeNull();
+    expect(readIncomingAsk(root, addr, 'mismatch')).toBeNull();
+    expect(pendingAsks(root, addr)).toEqual([]);
+  });
 });
 
 describe('descriptor-relative filesystem safety', () => {
@@ -413,7 +440,7 @@ describe('descriptor-relative filesystem safety', () => {
     const drainReplacement = `${drainInbox}.replacement`;
     fs.mkdirSync(drainInbox);
     fs.mkdirSync(drainReplacement);
-    fs.writeFileSync(path.join(drainInbox, '1000-pinned.json'), JSON.stringify(letter({ id: 'drain-race' })));
+    fs.writeFileSync(path.join(drainInbox, '1000-drain-race.json'), JSON.stringify(letter({ id: 'drain-race', ts: 1000 })));
     fs.writeFileSync(path.join(drainReplacement, '1000-attacker.json'), JSON.stringify(letter({ body: 'attacker' })));
 
     let drained: Letter[] = [];
@@ -621,7 +648,9 @@ describe('audit log', () => {
     const file = auditLogPath(root);
     expect(fs.existsSync(`${file}.1`)).toBe(true); // rotated generation exists
     expect(fs.statSync(file).size).toBeLessThan(1024 * 1024); // fresh log is small
-    expect(readAudit(root, 10).length).toBeGreaterThan(0); // still readable after rotation
+    const tail = readAudit(root, 10);
+    expect(tail.length).toBe(10); // rotated and current generations are read together
+    expect(tail[0]!.ts).toBeLessThan(tail[9]!.ts);
   });
 
   it('previewBody strips ANSI/CSI escapes (peer-controlled text reaches raw terminals)', () => {
