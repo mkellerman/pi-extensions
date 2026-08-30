@@ -130,7 +130,7 @@ Evidence is size-bounded and terminal control characters are removed before disp
 There are no normal turn or tool-call limits. Children are bounded by:
 
 - Wall-clock timeout
-- Provider-reported token usage
+- Budget-accounted token usage (input + output by default)
 - Provider-reported cost
 
 Defaults per child:
@@ -145,9 +145,11 @@ Fan-outs can also use shared `maxTotalTokens` and `maxTotalCostUsd` budgets. At 
 
 Token accounting can use:
 
-- `provider-total`
-- `uncached`
-- `input-output`
+- `input-output` (default): uncached input plus output; repeated cache reads do not consume the token budget
+- `uncached`: input plus output and cache writes
+- `provider-total`: the provider-reported billed total, including cache reads on every turn
+
+Usage and status retain provider totals separately from budget-accounted tokens. Explicit `provider-total` remains useful when a budget is intended to track billed/provider volume. Existing configuration that explicitly selected it is unchanged; omitted settings migrate to the safer `input-output` default.
 
 Usage views include elapsed time, turns, tool calls, last activity, input/output/cache tokens, cost, and descriptive diagnostics.
 
@@ -188,7 +190,7 @@ Example:
   "maxTotalTokens": 1000000,
   "maxTotalCostUsd": 10,
   "softBudgetThresholds": [0.5, 0.75, 0.9],
-  "tokenAccounting": "provider-total",
+  "tokenAccounting": "input-output",
   "modelPolicy": "balanced",
   "modelPolicies": {
     "economy": "provider/economy-model",

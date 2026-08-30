@@ -5,6 +5,11 @@ import { describe, expect, it } from 'vitest';
 import { normalizeDetachShortcut, readDelegateConfigFile, readDelegateEnv, resolveDelegateConfig, resolveModelPolicy, writeDelegateConfigFile, type DelegateConfigFileIo } from '../src/config.ts';
 
 describe('delegate configuration', () => {
+  it('defaults omitted accounting to input-output while preserving explicit legacy selection', () => {
+    expect(resolveDelegateConfig().tokenAccounting).toBe('input-output');
+    expect(resolveDelegateConfig({ file: { tokenAccounting: 'provider-total' } }).tokenAccounting).toBe('provider-total');
+  });
+
   it('applies explicit > file > environment > package-default precedence', () => {
     const config = resolveDelegateConfig({
       env: { PI_DELEGATE_MAX_TOKENS: '100000', PI_DELEGATE_MAX_CONCURRENT: '2' },

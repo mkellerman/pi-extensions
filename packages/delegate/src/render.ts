@@ -142,7 +142,8 @@ export function collapsedRunMetrics(run: DelegateRunSnapshot, visible: Collapsed
   if (visible.elapsed && typeof run.elapsedMs === 'number') parts.push(elapsed(run.elapsedMs));
   if (visible.tokens && run.usage) {
     const limit = visible.budget && run.budget?.maxTotalTokens ? `/${compactNumber(run.budget.maxTotalTokens)}` : '';
-    parts.push(`${compactNumber(run.usage.totalTokens)}${limit} tokens`);
+    const tokens = run.budget?.accountedTokens ?? run.usage.inputTokens + run.usage.outputTokens;
+    parts.push(`${compactNumber(tokens)}${limit} budget tokens${tokens !== run.usage.totalTokens ? ` (${compactNumber(run.usage.totalTokens)} provider)` : ''}`);
   }
   if (visible.cost && typeof run.usage?.cost === 'number') {
     const limit = visible.budget && run.budget?.maxTotalCostUsd ? `/$${run.budget.maxTotalCostUsd.toFixed(2)}` : '';
@@ -157,7 +158,7 @@ export function expandedUsageLines(run: DelegateRunSnapshot, theme: RenderTheme 
   const cache = (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
   const lines = [theme.fg('dim', ` usage · input ${compactNumber(usage.inputTokens)} · output ${compactNumber(usage.outputTokens)} · cache ${compactNumber(cache)} · total ${compactNumber(usage.totalTokens)}${typeof usage.cost === 'number' ? ` · $${usage.cost.toFixed(3)}` : ''}`)];
   if (run.budget) {
-    const tokens = run.budget.tokenPercent === undefined ? '' : `tokens ${run.budget.tokenPercent.toFixed(1)}%`;
+    const tokens = run.budget.tokenPercent === undefined ? '' : `${run.budget.tokenAccounting ?? 'input-output'} tokens ${run.budget.tokenPercent.toFixed(1)}% (${compactNumber(run.budget.accountedTokens ?? 0)} accounted)`;
     const cost = run.budget.costPercent === undefined ? '' : `cost ${run.budget.costPercent.toFixed(1)}%`;
     if (tokens || cost) lines.push(theme.fg('dim', ` budget · ${[tokens, cost].filter(Boolean).join(' · ')}`));
   }

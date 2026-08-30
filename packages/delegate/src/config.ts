@@ -54,7 +54,7 @@ export const PACKAGE_DEFAULTS: ResolvedDelegateConfig = {
   maxCostUsd: DEFAULT_MAX_COST_USD,
   maxConcurrent: 4,
   softBudgetThresholds: [0.5, 0.75, 0.9],
-  tokenAccounting: 'provider-total',
+  tokenAccounting: 'input-output',
   modelPolicy: 'inherit',
   modelPolicies: {},
   collapsedView: { elapsed: true, tokens: true, cost: true, budget: true, activity: true },

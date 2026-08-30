@@ -190,6 +190,22 @@ describe('lifecycle', () => {
     expect(run.status).toBe('partial');
   });
 
+  it('excludes repeated cache reads from the default shared budget', () => {
+    const registry = new RunRegistry();
+    const run = registry.create('cached fanout', 'foreground', [child('running')], undefined, { maxTotalTokens: 500_000, tokenAccounting: 'input-output' });
+    run.children[0]!.tokenAccounting = 'input-output';
+    run.children[0]!.usage = { inputTokens: 64_209, outputTokens: 3_807, cacheReadTokens: 485_888, totalTokens: 553_904 };
+    reconcileSnapshotMetrics(run);
+    expect(run.budget).toMatchObject({ accountedTokens: 68_016, tokenPercent: 13.6032 });
+    expect(sharedBudgetExhaustionReason(run)).toBeUndefined();
+
+    run.children[0]!.tokenAccounting = 'provider-total';
+    reconcileSnapshotMetrics(run);
+    expect(run.budget?.accountedTokens).toBe(553_904);
+    expect(sharedBudgetExhaustionReason(run)).toContain('553904 budget-accounted');
+    expect(sharedBudgetExhaustionReason(run)).toContain('553904 provider-total');
+  });
+
   it('reconciles aggregate cost exhaustion and live snapshot metrics', () => {
     const registry = new RunRegistry();
     const run = registry.create('snapshot', 'foreground', [child('running'), child('running')], undefined, { maxTotalCostUsd: 0.5 });

@@ -222,20 +222,30 @@ describe('subagent runtime usage telemetry', () => {
     expect(runtime.listRuns()[0]?.telemetry).toMatchObject({ turns: 1, toolCalls: 1, usage: result.usage });
   });
 
-  it('enforces explicit token accounting policies while defaulting to provider total', async () => {
+  it('defaults to input-output while preserving explicit provider-total enforcement', async () => {
     const { createSubagentRuntime } = await importRuntime();
     mockState.usageByPrompt.set('accounting', { input: 100, output: 20, cacheRead: 80, cacheWrite: 5, totalTokens: 205 });
     const runtime = createSubagentRuntime({ namespace: 'accounting-test', maxConcurrent: 1 });
 
-    const providerTotal = await runtime.spawn({ prompt: 'accounting', maxTokens: 150, timeoutMs: 1_000 });
+    const defaultResult = await runtime.spawn({ prompt: 'accounting', maxTokens: 150, timeoutMs: 1_000 });
+    expect(defaultResult.ok).toBe(true);
+
+    const providerTotal = await runtime.spawn({ prompt: 'accounting', maxTokens: 150, tokenAccounting: 'provider-total', timeoutMs: 1_000 });
     expect(providerTotal.ok).toBe(false);
     if (!providerTotal.ok) expect(providerTotal.error).toMatch(/Token budget exceeded/);
 
-    const inputOutput = await runtime.spawn({ prompt: 'accounting', maxTokens: 150, tokenAccounting: 'input-output', timeoutMs: 1_000 });
-    expect(inputOutput.ok).toBe(true);
-
-    const uncached = await runtime.spawn({ prompt: 'accounting', maxTokens: 50, tokenAccounting: 'uncached', timeoutMs: 1_000 });
+    const uncached = await runtime.spawn({ prompt: 'accounting', maxTokens: 130, tokenAccounting: 'uncached', timeoutMs: 1_000 });
     expect(uncached.ok).toBe(true);
+  });
+
+  it('does not stop a child at 500k solely because multi-turn cache reads inflate provider total', async () => {
+    const { createSubagentRuntime } = await importRuntime();
+    mockState.usageByPrompt.set('production-cache-telemetry', { input: 64_209, output: 3_807, cacheRead: 485_888, totalTokens: 553_904 });
+    const runtime = createSubagentRuntime({ namespace: 'production-accounting-test', maxConcurrent: 1 });
+
+    expect((await runtime.spawn({ prompt: 'production-cache-telemetry', maxTokens: 500_000, timeoutMs: 1_000 })).ok).toBe(true);
+    const billed = await runtime.spawn({ prompt: 'production-cache-telemetry', maxTokens: 500_000, tokenAccounting: 'provider-total', timeoutMs: 1_000 });
+    expect(billed.ok).toBe(false);
   });
 
   it('injects configurable soft threshold notices without aborting', async () => {
@@ -289,12 +299,13 @@ describe('subagent runtime usage telemetry', () => {
     const provider = await runtime.spawn({ prompt: 'accounted-threshold', maxTokens: 100, budgetThresholds: [0.5], timeoutMs: 1_000 });
     const providerPrompts = [...mockState.prompts];
     mockState.prompts.length = 0;
-    const uncached = await runtime.spawn({ prompt: 'accounted-threshold', maxTokens: 100, tokenAccounting: 'uncached', budgetThresholds: [0.5], timeoutMs: 1_000 });
+    const uncached = await runtime.spawn({ prompt: 'accounted-threshold', maxTokens: 120, tokenAccounting: 'uncached', budgetThresholds: [0.5], timeoutMs: 1_000 });
 
     expect(provider.ok).toBe(false);
     expect(providerPrompts).toHaveLength(1);
     expect(uncached.ok).toBe(true);
-    expect(mockState.prompts).toHaveLength(1);
+    expect(mockState.prompts).toHaveLength(2);
+    expect(mockState.prompts[1]).toContain('uncached accounting');
   });
 
   it('does not inject a queued soft notice after the same message settles over a hard budget', async () => {

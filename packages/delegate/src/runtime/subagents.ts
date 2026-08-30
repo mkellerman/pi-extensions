@@ -45,6 +45,7 @@ import {
 import { Type, type TSchema } from 'typebox';
 import { Value } from 'typebox/value';
 import { sanitizeTerminalString } from '../sanitize.js';
+import { accountedTokens } from '../token-accounting.js';
 
 // ── Public types ───────────────────────────────────────────────────────────
 
@@ -146,7 +147,7 @@ export interface SpawnOptions {
   onUsage?: (usage: SpawnUsage) => void;
   /** Receives live turns/toolCalls/lastActivity plus cumulative usage telemetry. */
   onTelemetry?: (telemetry: SpawnTelemetry) => void;
-  /** Token accounting policy used for maxTokens and soft threshold checks. Default: provider-total. */
+  /** Token accounting policy used for maxTokens and soft threshold checks. Default: input-output. */
   tokenAccounting?: TokenAccountingPolicy;
   /** Soft budget threshold percentages/fractions. Default: 50/75/90. Disable with []. */
   budgetThresholds?: number[];
@@ -506,14 +507,7 @@ function sumUsage(messages: readonly any[]): SpawnUsage {
 }
 
 function accountingTokens(usage: SpawnUsage, policy: TokenAccountingPolicy): number {
-  switch (policy) {
-    case 'input-output':
-      return usage.inputTokens + usage.outputTokens;
-    case 'uncached':
-      return Math.max(0, usage.inputTokens - usage.cacheReadTokens) + usage.outputTokens + usage.cacheWriteTokens;
-    case 'provider-total':
-      return usage.totalTokens;
-  }
+  return accountedTokens(usage, policy);
 }
 
 function normalizeThresholds(value: number[] | undefined): number[] {
@@ -523,13 +517,13 @@ function normalizeThresholds(value: number[] | undefined): number[] {
     .filter((n) => Number.isFinite(n) && n > 0 && n < 1))].sort((a, b) => a - b);
 }
 
-function thresholdNotice(kind: 'token' | 'cost', threshold: number, used: number, budget: number): string {
+function thresholdNotice(kind: 'token' | 'cost', threshold: number, used: number, budget: number, accounting?: TokenAccountingPolicy, providerTotal?: number): string {
   const percent = Math.round(threshold * 100);
   const unit = kind === 'token' ? 'token' : 'cost';
   const spent = kind === 'cost' ? `$${used.toFixed(4)}` : String(Math.floor(used));
   const limit = kind === 'cost' ? `$${budget}` : String(Math.floor(budget));
   return [
-    `Soft budget notice: this child has used at least ${percent}% of its ${unit} budget (${spent} of ${limit}).`,
+    `Soft budget notice: this child has used at least ${percent}% of its ${unit} budget (${spent} of ${limit})${kind === 'token' ? ` using ${accounting} accounting; provider total ${providerTotal}` : ''}.`,
     'Assess whether your current evidence is sufficient to answer now.',
     'If sufficient, provide your final response; if not, continue only with the minimum additional work needed.',
     'Do not assume any task shape beyond your assigned objective.',
@@ -1405,7 +1399,7 @@ export function createSubagentRuntime(options: {
     let toolCallCount = 0;
     let lastActivity = Date.now();
     const liveUsage = emptyUsage();
-    const tokenAccounting = opts.tokenAccounting ?? 'provider-total';
+    const tokenAccounting = opts.tokenAccounting ?? 'input-output';
     const budgetThresholds = normalizeThresholds(opts.budgetThresholds);
     const notifiedTokenThresholds = new Set<number>();
     const notifiedCostThresholds = new Set<number>();
@@ -1425,7 +1419,7 @@ export function createSubagentRuntime(options: {
         for (const threshold of budgetThresholds) {
           if (!notifiedTokenThresholds.has(threshold) && used >= opts.maxTokens * threshold) {
             notifiedTokenThresholds.add(threshold);
-            notificationQueue.push(thresholdNotice('token', threshold, used, opts.maxTokens));
+            notificationQueue.push(thresholdNotice('token', threshold, used, opts.maxTokens, tokenAccounting, liveUsage.totalTokens));
           }
         }
       }

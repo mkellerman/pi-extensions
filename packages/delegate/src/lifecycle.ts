@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { normalizeAdmissionReceipt } from './admission-receipt.js';
 import { normalizeRunEvent, normalizeRunEvents, RUN_EVENT_LIMITS, runEvent, type RunEvent, type RunEventInput } from './run-events.js';
 import { steeringEvent, type SteeringEventInput } from './steering.js';
+import { aggregateAccountedTokens } from './token-accounting.js';
 import type { BudgetSnapshot, ChildSnapshot, DelegateRunSnapshot, ExecutionMode, EvidencePacket, SteeringEvent, UsageSnapshot } from './types.js';
 import { EVIDENCE_SCHEMA_VERSION, STEERING_EVENT_SCHEMA_VERSION } from './types.js';
 
@@ -195,6 +196,8 @@ export function sumSnapshotUsage(children: ChildSnapshot[]): UsageSnapshot | und
     usage.inputTokens += child.usage.inputTokens;
     usage.outputTokens += child.usage.outputTokens;
     usage.totalTokens += child.usage.totalTokens;
+    if (typeof child.usage.cacheReadTokens === 'number') usage.cacheReadTokens = (usage.cacheReadTokens ?? 0) + child.usage.cacheReadTokens;
+    if (typeof child.usage.cacheWriteTokens === 'number') usage.cacheWriteTokens = (usage.cacheWriteTokens ?? 0) + child.usage.cacheWriteTokens;
     if (typeof child.usage.cost === 'number') usage.cost = (usage.cost ?? 0) + child.usage.cost;
   }
   return seen ? usage : undefined;
@@ -209,7 +212,9 @@ export function reconcileSnapshotMetrics(run: DelegateRunSnapshot, now = Date.no
     changed = true;
   }
   if (run.budget && usage) {
-    const tokenPercent = run.budget.maxTotalTokens ? Math.min(999, (usage.totalTokens / run.budget.maxTotalTokens) * 100) : undefined;
+    const accounted = aggregateAccountedTokens(run.children, run.budget.tokenAccounting ?? 'input-output');
+    run.budget.accountedTokens = accounted;
+    const tokenPercent = run.budget.maxTotalTokens ? Math.min(999, (accounted / run.budget.maxTotalTokens) * 100) : undefined;
     const costPercent = run.budget.maxTotalCostUsd && typeof usage.cost === 'number' ? Math.min(999, (usage.cost / run.budget.maxTotalCostUsd) * 100) : undefined;
     if (run.budget.tokenPercent !== tokenPercent) { run.budget.tokenPercent = tokenPercent; changed = true; }
     if (run.budget.costPercent !== costPercent) { run.budget.costPercent = costPercent; changed = true; }
@@ -234,8 +239,9 @@ export function sharedBudgetExhaustionReason(run: DelegateRunSnapshot): string |
   const usage = run.usage;
   if (!budget || !usage) return undefined;
   if (budget.reason) return budget.reason;
-  if (budget.maxTotalTokens !== undefined && usage.totalTokens >= budget.maxTotalTokens) {
-    return `Shared token budget exhausted: aggregate totalTokens ${usage.totalTokens} reached maxTotalTokens ${budget.maxTotalTokens}.`;
+  const accounted = budget.accountedTokens ?? aggregateAccountedTokens(run.children, budget.tokenAccounting ?? 'input-output');
+  if (budget.maxTotalTokens !== undefined && accounted >= budget.maxTotalTokens) {
+    return `Shared token budget exhausted: ${accounted} budget-accounted tokens reached maxTotalTokens ${budget.maxTotalTokens} (${usage.totalTokens} provider-total tokens).`;
   }
   if (budget.maxTotalCostUsd !== undefined && typeof usage.cost === 'number' && usage.cost >= budget.maxTotalCostUsd) {
     return `Shared cost budget exhausted: aggregate cost $${usage.cost.toFixed(6)} reached maxTotalCostUsd $${budget.maxTotalCostUsd}.`;

@@ -19,6 +19,7 @@ import { collapsedRunMetrics as renderCollapsedRunMetrics, renderChildren, rende
 import type { BudgetSnapshot, ChildSnapshot, DelegateRunSnapshot, DelegateTask, EvidencePacket, SharedBudgetRequest, UsageSnapshot } from './types.js';
 import { MAX_DELEGATE_TASKS } from './types.js';
 import { createSubagentRuntime, readRunArtifacts, sweepRunArtifactsOnce } from './runtime/subagents.js';
+import { accountedTokens, aggregateAccountedTokens } from './token-accounting.js';
 
 export * from './admission.js';
 export * from './capabilities.js';
@@ -33,6 +34,7 @@ export * from './lifecycle.js';
 export * from './ownership.js';
 export * from './render.js';
 export * from './types.js';
+export * from './token-accounting.js';
 
 const AGENT_DIR = getAgentDir();
 const CONFIG_PATH = defaultConfigPath(AGENT_DIR);
@@ -143,12 +145,8 @@ function sumChildUsage(children: ChildSnapshot[]): UsageSnapshot | undefined {
   return seen ? usage : undefined;
 }
 
-function aggregateAccountingTokens(usage: UsageSnapshot): number {
-  if (delegateConfig.tokenAccounting === 'input-output') return usage.inputTokens + usage.outputTokens;
-  if (delegateConfig.tokenAccounting === 'uncached') {
-    return Math.max(0, usage.inputTokens - (usage.cacheReadTokens ?? 0)) + usage.outputTokens + (usage.cacheWriteTokens ?? 0);
-  }
-  return usage.totalTokens;
+function runAccountedTokens(run: DelegateRunSnapshot): number {
+  return aggregateAccountedTokens(run.children, run.budget?.tokenAccounting ?? delegateConfig.tokenAccounting);
 }
 
 function refreshRunUsage(run: DelegateRunSnapshot): boolean {
@@ -161,7 +159,9 @@ function refreshRunUsage(run: DelegateRunSnapshot): boolean {
   }
   const budget = run.budget;
   if (budget && runUsage) {
-    const tokenPercent = budget.maxTotalTokens ? Math.min(999, (aggregateAccountingTokens(runUsage) / budget.maxTotalTokens) * 100) : undefined;
+    const budgetTokens = runAccountedTokens(run);
+    if (budget.accountedTokens !== budgetTokens) { budget.accountedTokens = budgetTokens; changed = true; }
+    const tokenPercent = budget.maxTotalTokens ? Math.min(999, (budgetTokens / budget.maxTotalTokens) * 100) : undefined;
     const costPercent = budget.maxTotalCostUsd && typeof runUsage.cost === 'number' ? Math.min(999, (runUsage.cost / budget.maxTotalCostUsd) * 100) : undefined;
     if (budget.tokenPercent !== tokenPercent) { budget.tokenPercent = tokenPercent; changed = true; }
     if (budget.costPercent !== costPercent) { budget.costPercent = costPercent; changed = true; }
@@ -187,9 +187,9 @@ function sharedBudgetExhaustion(run: DelegateRunSnapshot): string | undefined {
   const usage = run.usage;
   if (!budget || !usage) return undefined;
   if (budget.reason) return budget.reason;
-  const accountedTokens = aggregateAccountingTokens(usage);
+  const accountedTokens = runAccountedTokens(run);
   if (budget.maxTotalTokens !== undefined && accountedTokens >= budget.maxTotalTokens) {
-    return `Shared token budget exhausted: aggregate ${delegateConfig.tokenAccounting} tokens ${accountedTokens} reached maxTotalTokens ${budget.maxTotalTokens}.`;
+    return `Shared token budget exhausted: ${accountedTokens} budget-accounted tokens reached maxTotalTokens ${budget.maxTotalTokens} (${usage.totalTokens} provider-total tokens).`;
   }
   if (budget.maxTotalCostUsd !== undefined && typeof usage.cost === 'number' && usage.cost >= budget.maxTotalCostUsd) {
     return `Shared cost budget exhausted: aggregate cost $${usage.cost.toFixed(6)} reached maxTotalCostUsd $${budget.maxTotalCostUsd}.`;
@@ -547,7 +547,10 @@ async function startRun(
     admissionReceipt: task.admissionReceipt,
   }));
   const ownerSession = ctx.sessionManager.getSessionFile();
-  const run = registry.create(admission.intent, admission.execution, children, ownerSession, normalizeSharedBudget(sharedBudget ?? { maxTotalTokens: delegateConfig.maxTotalTokens, maxTotalCostUsd: delegateConfig.maxTotalCostUsd }));
+  for (let index = 0; index < children.length; index++) children[index]!.tokenAccounting = admission.tasks[index]!.tokenAccounting ?? delegateConfig.tokenAccounting;
+  const normalizedBudget = normalizeSharedBudget(sharedBudget ?? { maxTotalTokens: delegateConfig.maxTotalTokens, maxTotalCostUsd: delegateConfig.maxTotalCostUsd });
+  if (normalizedBudget) normalizedBudget.tokenAccounting = delegateConfig.tokenAccounting;
+  const run = registry.create(admission.intent, admission.execution, children, ownerSession, normalizedBudget);
   appendRunEvent(run, {
     at: admission.admissionReceipt.at,
     type: 'admission.accepted',
@@ -599,7 +602,7 @@ async function startRun(
   const checkSharedBudget = () => {
     refreshRunUsage(run);
     const reason = sharedBudgetExhaustion(run);
-    const cause = sharedBudgetCauseFromUsage({ usage: run.usage, maxTotalTokens: run.budget?.maxTotalTokens, maxTotalCostUsd: run.budget?.maxTotalCostUsd, reason, accountedTokens: run.usage ? aggregateAccountingTokens(run.usage) : undefined });
+    const cause = sharedBudgetCauseFromUsage({ usage: run.usage, maxTotalTokens: run.budget?.maxTotalTokens, maxTotalCostUsd: run.budget?.maxTotalCostUsd, reason, accountedTokens: run.usage ? runAccountedTokens(run) : undefined });
     if (reason) exhaustSharedBudget(reason, cause);
   };
   emit();
@@ -622,11 +625,7 @@ async function startRun(
       const usage = child.usage;
       const thresholds = task.softBudgetThresholds ?? delegateConfig.softBudgetThresholds;
       if (!usage || !thresholds?.length) return;
-      const tokenUsed = task.tokenAccounting === 'input-output' || (task.tokenAccounting === undefined && delegateConfig.tokenAccounting === 'input-output')
-        ? usage.inputTokens + usage.outputTokens
-        : task.tokenAccounting === 'uncached' || (task.tokenAccounting === undefined && delegateConfig.tokenAccounting === 'uncached')
-          ? Math.max(0, usage.inputTokens - (usage.cacheReadTokens ?? 0)) + usage.outputTokens + (usage.cacheWriteTokens ?? 0)
-          : usage.totalTokens;
+      const tokenUsed = accountedTokens(usage, child.tokenAccounting ?? delegateConfig.tokenAccounting);
       const tokenRatio = task.grant.maxTokens > 0 ? tokenUsed / task.grant.maxTokens : 0;
       const costRatio = task.grant.maxCostUsd > 0 && typeof usage.cost === 'number' ? usage.cost / task.grant.maxCostUsd : 0;
       for (const raw of thresholds) {
@@ -634,7 +633,7 @@ async function startRun(
         if (!Number.isFinite(threshold) || threshold <= 0) continue;
         if (tokenRatio >= threshold && !emittedThresholds.has(`token:${threshold}`)) {
           emittedThresholds.add(`token:${threshold}`);
-          appendRunEvent(run, { type: 'budget.threshold', actor: 'runtime', childId: child.childId, reasonCode: 'delegate.budget.child_exhausted', message: `Child token budget crossed ${(threshold * 100).toFixed(0)}%.`, data: { kind: 'tokens', threshold, used: tokenUsed, budget: task.grant.maxTokens } });
+          appendRunEvent(run, { type: 'budget.threshold', actor: 'runtime', childId: child.childId, reasonCode: 'delegate.budget.child_exhausted', message: `Child token budget crossed ${(threshold * 100).toFixed(0)}%.`, data: { kind: 'tokens', threshold, used: tokenUsed, providerTotal: usage.totalTokens, accounting: child.tokenAccounting, budget: task.grant.maxTokens } });
         }
         if (costRatio >= threshold && !emittedThresholds.has(`cost:${threshold}`)) {
           emittedThresholds.add(`cost:${threshold}`);

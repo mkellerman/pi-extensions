@@ -1,4 +1,5 @@
 import type { AdmissionReceipt } from './admission-receipt.js';
+import type { TokenAccountingMode } from './config.js';
 import type { ReasonCode } from './reason-codes.js';
 import type { RunEvent } from './run-events.js';
 import type { SettlementCause } from './settlement.js';
@@ -149,6 +150,10 @@ export interface UsageSnapshot {
 
 export interface BudgetSnapshot {
   maxTotalTokens?: number;
+  /** Accounting used by the shared limit. Children may override it individually. */
+  tokenAccounting?: TokenAccountingMode;
+  /** Tokens charged to this budget (distinct from provider-reported totalTokens). */
+  accountedTokens?: number;
   maxTotalCostUsd?: number;
   tokenPercent?: number;
   costPercent?: number;
@@ -180,6 +185,8 @@ export interface PostRunDiagnosticsSnapshot {
 }
 
 export interface ChildSnapshot {
+  /** Accounting policy used for this child's limit and contribution to shared limits. */
+  tokenAccounting?: TokenAccountingMode;
   childId: string;
   taskId: string;
   label: string;

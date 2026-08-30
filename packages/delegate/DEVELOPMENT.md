@@ -118,9 +118,9 @@ Synchronous operations cannot be interrupted mid-call, so the runtime checks the
 
 Token accounting policies:
 
-- `provider-total`: provider-reported total
-- `uncached`: uncached input plus output and cache writes
-- `input-output`: direct input plus output
+- `input-output` (default): direct uncached input plus output; excludes repeated cache reads
+- `uncached`: input plus output and cache writes (pi reports cache reads separately)
+- `provider-total`: provider-reported billed total, including cache reads
 
 Runtime usage carries input, output, cache-read, cache-write, total tokens, and cost. Turns and tool calls are telemetry, never normal limits.
 
