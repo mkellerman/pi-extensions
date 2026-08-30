@@ -13,6 +13,8 @@ import { DelegateToolParametersSchema, EvidenceSchema } from './contracts.js';
 import { RunRegistry } from './lifecycle.js';
 import { createDelegateFooterCoordinator } from './footer.js';
 import { abortLineage, partialEvidenceForSettlement, settlementCauseFromFailure, sharedBudgetCauseFromUsage, type SettlementCause } from './settlement.js';
+import { steeringEvent, validateSteeringRequest } from './steering.js';
+import { STEERING_REQUEST_SCHEMA_VERSION } from './types.js';
 import { collapsedRunMetrics as renderCollapsedRunMetrics, renderChildren, renderResultBody, sanitizeRenderedChildContent, short } from './render.js';
 import type { BudgetSnapshot, ChildSnapshot, DelegateRunSnapshot, DelegateTask, EvidencePacket, SharedBudgetRequest, UsageSnapshot } from './types.js';
 import { MAX_DELEGATE_TASKS } from './types.js';
@@ -876,6 +878,66 @@ export default function delegateExtension(pi: ExtensionAPI) {
         const currentSession = ctx.sessionManager.getSessionFile();
         if (run.ownerSession && (!currentSession || run.ownerSession !== currentSession)) {
           return result('Delegation run belongs to another session.');
+        }
+        if (params.action === 'steer') {
+          const requestId = params.requestId ?? `steer-${Date.now().toString(36)}`;
+          const validation = validateSteeringRequest({
+            schemaVersion: STEERING_REQUEST_SCHEMA_VERSION,
+            requestId,
+            childId: params.childId,
+            message: params.message,
+            narrow: params.narrow,
+            reason: params.reason,
+          }, { children: run.children });
+          if (!validation.ok) {
+            registry.appendSteeringEvent(run, steeringEvent({
+              requestId,
+              childId: params.childId ?? 'unknown',
+              type: 'refused',
+              reasonCode: validation.reasonCode,
+              messagePreview: validation.message,
+              receipt: validation.receipt,
+            }));
+            return result(`Steering refused: ${validation.message}`, publicSnapshot(run));
+          }
+          if (validation.request.narrow) {
+            registry.appendSteeringEvent(run, steeringEvent({
+              requestId,
+              childId: validation.child.childId,
+              type: 'refused',
+              reasonCode: 'delegate.capability.tools_narrowed',
+              messagePreview: 'Live capability narrowing is not yet mechanically supported by the child runtime.',
+              receipt: validation.receipt,
+            }));
+            return result('Steering refused: live capability narrowing is not yet mechanically supported; no grant was changed.', publicSnapshot(run));
+          }
+          if (!validation.child.runtimeRunId || !validation.request.message) {
+            registry.appendSteeringEvent(run, steeringEvent({
+              requestId,
+              childId: validation.child.childId,
+              type: 'not-delivered',
+              messagePreview: 'Child runtime is not available for steering.',
+              receipt: validation.receipt,
+            }));
+            return result('Steering was not delivered: child runtime is unavailable.', publicSnapshot(run));
+          }
+          registry.appendSteeringEvent(run, steeringEvent({
+            requestId,
+            childId: validation.child.childId,
+            type: 'requested',
+            messagePreview: validation.request.message,
+            receipt: validation.receipt,
+          }));
+          const delivered = await runtime.steer(validation.child.runtimeRunId, validation.request.message);
+          registry.appendSteeringEvent(run, steeringEvent({
+            requestId,
+            childId: validation.child.childId,
+            type: delivered.ok ? 'delivered' : 'not-delivered',
+            messagePreview: delivered.ok ? 'Steering delivered.' : delivered.message,
+            receipt: validation.receipt,
+          }));
+          publishDelegateState(run.ownerSession);
+          return result(delivered.ok ? `Steering delivered to ${validation.child.childId}.` : `Steering was not delivered: ${delivered.message}`, publicSnapshot(run));
         }
         if (params.action === 'cancel') {
           const selected = params.childId ? run.children.filter((child) => child.childId === params.childId) : run.children;

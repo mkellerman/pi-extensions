@@ -92,6 +92,16 @@ You can ask explicitly:
 Delegate this in the background and do not wait for the result.
 ```
 
+## Mid-run steering
+
+A running child can receive a bounded message without being respawned:
+
+```text
+Ask delegate to steer the selected child with updated instructions.
+```
+
+The model-facing `steer` action is ownership-scoped, persists requested and delivered/not-delivered provenance, and never resets child budgets. Live capability narrowing remains fail-closed until the runtime can mechanically enforce tool, path, and budget changes; narrowing requests are currently refused without changing the child grant.
+
 ## Mutation modes
 
 | Mode | Behavior |

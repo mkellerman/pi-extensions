@@ -71,18 +71,22 @@ export const SteeringRequestSchema = Type.Object({
 }, { additionalProperties: false });
 
 export const DelegateToolParametersSchema = Type.Object({
-  action: Type.Union([Type.Literal('start'), Type.Literal('status'), Type.Literal('result'), Type.Literal('cancel')]),
+  action: Type.Union([Type.Literal('start'), Type.Literal('status'), Type.Literal('result'), Type.Literal('cancel'), Type.Literal('steer')]),
   intent: Type.Optional(Type.String({ description: 'Why this delegation run exists; required for start' })),
   execution: Type.Optional(Type.Union([Type.Literal('foreground'), Type.Literal('background')])),
   tasks: Type.Optional(Type.Array(TaskSchema, { description: 'Independent child contracts; required for start' })),
   sharedBudget: Type.Optional(SharedBudgetSchema),
   maxTotalTokens: Type.Optional(Type.Number({ description: 'Optional shared aggregate token budget for this fan-out run' })),
   maxTotalCostUsd: Type.Optional(Type.Number({ description: 'Optional shared aggregate cost budget in USD' })),
-  runId: Type.Optional(Type.String({ description: 'Full run id or unique prefix for status/result/cancel' })),
-  childId: Type.Optional(Type.String({ description: 'Optional child id for cancel' })),
+  runId: Type.Optional(Type.String({ description: 'Full run id or unique prefix for status/result/cancel/steer' })),
+  childId: Type.Optional(Type.String({ description: 'Optional child id for cancel; required for steer' })),
+  requestId: Type.Optional(Type.String({ maxLength: STEERING_LIMITS.requestIdChars, description: 'Optional idempotency key for steering' })),
+  message: Type.Optional(Type.String({ maxLength: STEERING_LIMITS.messageChars, description: 'Bounded message injected into a running child for steer' })),
+  narrow: Type.Optional(SteeringNarrowingSchema),
+  reason: Type.Optional(Type.String({ maxLength: STEERING_LIMITS.reasonChars })),
 });
 
-export type DelegateToolAction = 'start' | 'status' | 'result' | 'cancel';
+export type DelegateToolAction = 'start' | 'status' | 'result' | 'cancel' | 'steer';
 
 export interface AdmissionMetadataExtension {
   readonly kind: 'admission-metadata';

@@ -43,6 +43,9 @@ The extension registers:
 - `status`
 - `result`
 - `cancel`
+- `steer`
+
+`steer` injects a bounded message into one active child without respawning it and persists steering provenance. Capability-narrowing steering is currently refused fail-closed because the runtime does not yet mechanically reconfigure live tool/path/budget enforcement.
 
 A start request admits at most eight children. Foreground waits for settlement unless detached; background returns after admission.
 
