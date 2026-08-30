@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { normalizeAdmissionReceipt } from './admission-receipt.js';
 import { normalizeRunEvent, normalizeRunEvents, RUN_EVENT_LIMITS, runEvent, type RunEvent, type RunEventInput } from './run-events.js';
-import type { BudgetSnapshot, ChildSnapshot, DelegateRunSnapshot, ExecutionMode, EvidencePacket, UsageSnapshot } from './types.js';
-import { EVIDENCE_SCHEMA_VERSION } from './types.js';
+import { steeringEvent, type SteeringEventInput } from './steering.js';
+import type { BudgetSnapshot, ChildSnapshot, DelegateRunSnapshot, ExecutionMode, EvidencePacket, SteeringEvent, UsageSnapshot } from './types.js';
+import { EVIDENCE_SCHEMA_VERSION, STEERING_EVENT_SCHEMA_VERSION } from './types.js';
 
 function validRun(value: unknown): value is DelegateRunSnapshot {
   if (!value || typeof value !== 'object') return false;
@@ -15,6 +17,62 @@ function cloneRun(run: DelegateRunSnapshot): DelegateRunSnapshot {
   return JSON.parse(JSON.stringify(run)) as DelegateRunSnapshot;
 }
 
+export const STEERING_PROVENANCE_LIMITS = {
+  events: 128,
+} as const;
+
+export type PersistedSteeringEvent = SteeringEvent & { readonly revision: number };
+export type SteeringProvenanceRunSnapshot = DelegateRunSnapshot & {
+  steeringRevision?: number;
+  steeringEvents?: PersistedSteeringEvent[];
+};
+
+function safeSteeringRevision(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+function withSteeringProvenance(run: DelegateRunSnapshot): SteeringProvenanceRunSnapshot {
+  return run as SteeringProvenanceRunSnapshot;
+}
+
+function normalizeSteeringEvent(value: unknown): PersistedSteeringEvent | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const row = value as Record<string, unknown>;
+  if (row.schemaVersion !== STEERING_EVENT_SCHEMA_VERSION || typeof row.type !== 'string') return undefined;
+  const receipt = normalizeAdmissionReceipt(row.receipt);
+  const revision = safeSteeringRevision(row.revision);
+  if (revision <= 0) return undefined;
+  const event = steeringEvent({
+    eventId: typeof row.eventId === 'string' ? row.eventId : undefined,
+    requestId: typeof row.requestId === 'string' ? row.requestId : 'steering',
+    childId: typeof row.childId === 'string' ? row.childId : 'child',
+    at: typeof row.at === 'number' ? row.at : undefined,
+    type: row.type,
+    messagePreview: typeof row.messagePreview === 'string' ? row.messagePreview : undefined,
+    reasonCode: typeof row.reasonCode === 'string' ? row.reasonCode : undefined,
+    ...(receipt ? { receipt } : {}),
+  });
+  return { ...event, revision };
+}
+
+export function normalizeSteeringEvents(value: unknown): PersistedSteeringEvent[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .slice(-STEERING_PROVENANCE_LIMITS.events)
+    .map(normalizeSteeringEvent)
+    .filter((event): event is PersistedSteeringEvent => Boolean(event));
+}
+
+function compactSteeringEvents(events: readonly PersistedSteeringEvent[]): PersistedSteeringEvent[] {
+  return events.slice(-STEERING_PROVENANCE_LIMITS.events);
+}
+
+export function currentSteeringRevision(run: DelegateRunSnapshot): number {
+  const provenance = withSteeringProvenance(run);
+  const eventRevision = normalizeSteeringEvents(provenance.steeringEvents).reduce((max, event) => Math.max(max, event.revision), 0);
+  return Math.max(safeSteeringRevision(provenance.steeringRevision), eventRevision);
+}
+
 function normalizePersistedRun(run: DelegateRunSnapshot): DelegateRunSnapshot {
   const next = cloneRun(run);
   if ('runEvents' in next) {
@@ -22,6 +80,15 @@ function normalizePersistedRun(run: DelegateRunSnapshot): DelegateRunSnapshot {
     if (events.length > 0) next.runEvents = events;
     else delete next.runEvents;
   }
+  const provenance = withSteeringProvenance(next);
+  if ('steeringEvents' in provenance) {
+    const events = normalizeSteeringEvents(provenance.steeringEvents);
+    if (events.length > 0) provenance.steeringEvents = compactSteeringEvents(events);
+    else delete provenance.steeringEvents;
+  }
+  const revision = currentSteeringRevision(provenance);
+  if (revision > 0) provenance.steeringRevision = revision;
+  else delete provenance.steeringRevision;
   return next;
 }
 
@@ -335,6 +402,26 @@ export class RunRegistry {
     appendLifecycleEvent(run, input);
     this.touch(run);
     return run.runEvents ?? [];
+  }
+
+  appendSteeringEvent(run: DelegateRunSnapshot, input: SteeringEventInput | SteeringEvent): PersistedSteeringEvent[] {
+    const provenance = withSteeringProvenance(run);
+    const current = currentSteeringRevision(run);
+    const event = steeringEvent({
+      eventId: input.eventId,
+      requestId: input.requestId,
+      childId: input.childId,
+      at: input.at,
+      type: input.type,
+      messagePreview: input.messagePreview,
+      reasonCode: input.reasonCode,
+      ...(input.receipt ? { receipt: input.receipt } : {}),
+    });
+    const persisted: PersistedSteeringEvent = { ...event, revision: current + 1 };
+    provenance.steeringRevision = persisted.revision;
+    provenance.steeringEvents = compactSteeringEvents([...normalizeSteeringEvents(provenance.steeringEvents), persisted]);
+    this.touch(run);
+    return provenance.steeringEvents;
   }
 
   touch(run: DelegateRunSnapshot): void {

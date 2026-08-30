@@ -19,6 +19,8 @@ export const EVIDENCE_LIMITS = {
 
 export const EVIDENCE_ARRAY_TRUNCATION_INDICATOR = '…[truncated-items]' as const;
 
+export type EvidencePacketWithSteeringRevision = EvidencePacket & { readonly finalSteeringRevision?: number };
+
 const STATUSES = new Set(['complete', 'partial', 'blocked', 'failed']);
 const ARTIFACT_KINDS = new Set(['file', 'patch', 'test', 'log', 'reference']);
 
@@ -32,6 +34,15 @@ function sanitizeList(input: unknown, field: Parameters<typeof sanitizeTerminalF
   if (input.length > maxItems && out.length < maxItems) out.push(EVIDENCE_ARRAY_TRUNCATION_INDICATOR);
   else if (input.length > maxItems && out.length > 0) out[out.length - 1] = EVIDENCE_ARRAY_TRUNCATION_INDICATOR;
   return out;
+}
+
+function safeSteeringRevision(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+export function evidenceWithFinalSteeringRevision(packet: EvidencePacket, revision: unknown): EvidencePacketWithSteeringRevision {
+  const finalSteeringRevision = safeSteeringRevision(revision);
+  return finalSteeringRevision === undefined ? packet : { ...packet, finalSteeringRevision };
 }
 
 function enforceTotalRenderedLimit(packet: EvidencePacket): EvidencePacket {
@@ -66,7 +77,7 @@ function enforceTotalRenderedLimit(packet: EvidencePacket): EvidencePacket {
   return packet;
 }
 
-export function normalizeEvidence(value: unknown, fallbackSummary = ''): EvidencePacket {
+export function normalizeEvidence(value: unknown, fallbackSummary = ''): EvidencePacketWithSteeringRevision {
   const source = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
   const status = STATUSES.has(String(source.status)) ? (source.status as EvidencePacket['status']) : 'partial';
   const claims = Array.isArray(source.claims)
@@ -110,7 +121,8 @@ export function normalizeEvidence(value: unknown, fallbackSummary = ''): Evidenc
     commands: sanitizeList(source.commands, 'command', EVIDENCE_LIMITS.commands),
     unresolved: sanitizeList(source.unresolved, 'unresolved', EVIDENCE_LIMITS.unresolved),
   };
-  return enforceTotalRenderedLimit(packet);
+  const bounded = enforceTotalRenderedLimit(packet);
+  return evidenceWithFinalSteeringRevision(bounded, source.finalSteeringRevision);
 }
 
 export { sanitizeTerminalField, sanitizeTerminalString, stripTerminalControls, truncateTerminalString } from './sanitize.js';
