@@ -1,6 +1,6 @@
 import { Type } from 'typebox';
 import { EVIDENCE_LIMITS } from './evidence.js';
-import { EVIDENCE_SCHEMA_VERSION } from './types.js';
+import { EVIDENCE_SCHEMA_VERSION, STEERING_LIMITS, STEERING_REQUEST_SCHEMA_VERSION } from './types.js';
 import type { AdmissionReceipt } from './admission-receipt.js';
 import type { RunEvent } from './run-events.js';
 import type { BudgetSnapshot, CapabilityGrant, DelegateRunSnapshot, DelegateTask, EvidenceArtifact, EvidenceClaim } from './types.js';
@@ -49,6 +49,26 @@ export const TaskSchema = Type.Object({
     allowedPaths: Type.Optional(Type.Array(Type.String(), { description: 'Optional roots applying to both read and delegate_search; undefined means unrestricted' })),
   })),
 });
+
+export const SteeringNarrowingSchema = Type.Object({
+  tools: Type.Optional(Type.Array(Type.String(), { maxItems: STEERING_LIMITS.roots, description: 'Optional requested tool subset; omitted means unchanged' })),
+  readRoots: Type.Optional(Type.Array(Type.String({ maxLength: STEERING_LIMITS.rootChars }), { maxItems: STEERING_LIMITS.roots, description: 'Optional read-root subset; omitted means unchanged' })),
+  searchRoots: Type.Optional(Type.Array(Type.String({ maxLength: STEERING_LIMITS.rootChars }), { maxItems: STEERING_LIMITS.roots, description: 'Optional search-root subset; omitted means unchanged' })),
+  allowedPaths: Type.Optional(Type.Array(Type.String({ maxLength: STEERING_LIMITS.rootChars }), { maxItems: STEERING_LIMITS.roots, description: 'Optional common-root subset; omitted means unchanged' })),
+  timeoutMs: Type.Optional(Type.Number({ description: 'Optional remaining timeout; must be non-increasing versus current child grant' })),
+  deadlineAt: Type.Optional(Type.Number({ description: 'Optional epoch-millis deadline; must not extend current child timeout' })),
+  maxTokens: Type.Optional(Type.Number({ description: 'Optional token budget; must be non-increasing versus current child grant' })),
+  maxCostUsd: Type.Optional(Type.Number({ description: 'Optional cost budget; must be non-increasing versus current child grant' })),
+}, { additionalProperties: false });
+
+export const SteeringRequestSchema = Type.Object({
+  schemaVersion: Type.Literal(STEERING_REQUEST_SCHEMA_VERSION),
+  requestId: Type.String({ maxLength: STEERING_LIMITS.requestIdChars }),
+  childId: Type.String({ maxLength: STEERING_LIMITS.childIdChars }),
+  message: Type.Optional(Type.String({ maxLength: STEERING_LIMITS.messageChars })),
+  narrow: Type.Optional(SteeringNarrowingSchema),
+  reason: Type.Optional(Type.String({ maxLength: STEERING_LIMITS.reasonChars })),
+}, { additionalProperties: false });
 
 export const DelegateToolParametersSchema = Type.Object({
   action: Type.Union([Type.Literal('start'), Type.Literal('status'), Type.Literal('result'), Type.Literal('cancel')]),

@@ -1,9 +1,22 @@
 import type { AdmissionReceipt } from './admission-receipt.js';
+import type { ReasonCode } from './reason-codes.js';
 import type { RunEvent } from './run-events.js';
 import type { SettlementCause } from './settlement.js';
 
 export const MAX_DELEGATE_TASKS = 8;
 export const EVIDENCE_SCHEMA_VERSION = 'delegate.evidence.v1' as const;
+export const STEERING_REQUEST_SCHEMA_VERSION = 'delegate.steering-request.v1' as const;
+export const STEERING_EVENT_SCHEMA_VERSION = 'delegate.steering-event.v1' as const;
+
+export const STEERING_LIMITS = {
+  requestIdChars: 96,
+  childIdChars: 64,
+  messageChars: 4_000,
+  previewChars: 500,
+  reasonChars: 500,
+  rootChars: 500,
+  roots: 64,
+} as const;
 
 export type ExecutionMode = 'foreground' | 'background';
 export type MutationMode = 'none' | 'patch' | 'worktree' | 'shared';
@@ -44,6 +57,47 @@ export interface SharedBudgetRequest {
   maxTotalTokens?: number;
   /** Shared fan-out cost budget in USD across all children in a delegation run. */
   maxTotalCostUsd?: number;
+}
+
+export interface SteeringNarrowingRequest {
+  tools?: string[];
+  /** Optional path roots for runtime read access. Omitted means no steering change. */
+  readRoots?: string[];
+  /** Optional path roots for delegate_search access. Omitted means no steering change. */
+  searchRoots?: string[];
+  /** Optional roots applying to both read and delegate_search. Omitted means no steering change. */
+  allowedPaths?: string[];
+  timeoutMs?: number;
+  /** Absolute epoch-millis deadline; validators convert it into a non-increasing remaining timeout. */
+  deadlineAt?: number;
+  maxTokens?: number;
+  maxCostUsd?: number;
+}
+
+export interface SteeringRequest {
+  schemaVersion: typeof STEERING_REQUEST_SCHEMA_VERSION;
+  requestId: string;
+  childId: string;
+  message?: string;
+  /** Capability fields that can only narrow the child's current grant. Mutation/ownership are intentionally absent. */
+  narrow?: SteeringNarrowingRequest;
+  reason?: string;
+}
+
+export type SteeringEventType = 'requested' | 'refused' | 'delivered' | 'not-delivered' | 'narrowed' | (string & {});
+
+export interface SteeringEvent {
+  schemaVersion: typeof STEERING_EVENT_SCHEMA_VERSION;
+  eventId: string;
+  requestId: string;
+  childId: string;
+  at: number;
+  type: SteeringEventType;
+  messagePreview?: string;
+  reasonCode?: ReasonCode;
+  reasonKnown?: boolean;
+  reasonDisplay?: string;
+  receipt?: AdmissionReceipt;
 }
 
 export interface CapabilityGrant {
