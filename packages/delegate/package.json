@@ -1,0 +1,45 @@
+{
+  "name": "@mkellerman/pi-delegate",
+  "version": "0.1.0",
+  "description": "Safe asynchronous delegation with typed evidence and isolated mutation for pi",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "delegate",
+    "agents",
+    "subagents"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "pack:check": "npm pack --dry-run",
+    "pack:smoke": "node scripts/pack-smoke.mjs"
+  },
+  "dependencies": {
+    "typebox": "^1.1.34"
+  },
+  "devDependencies": {
+    "vitest": "^4.1.11"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "files": [
+    "src",
+    "scripts",
+    "README.md",
+    "DEVELOPMENT.md"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./footer": "./src/footer.ts"
+  }
+}
