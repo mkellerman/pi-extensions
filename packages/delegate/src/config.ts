@@ -58,7 +58,7 @@ export const PACKAGE_DEFAULTS: ResolvedDelegateConfig = {
   modelPolicy: 'inherit',
   modelPolicies: {},
   collapsedView: { elapsed: true, tokens: true, cost: true, budget: true, activity: true },
-  detachForegroundShortcut: 'ctrl+b',
+  detachForegroundShortcut: 'ctrl+shift+b',
 };
 
 function finite(value: unknown): number | undefined {

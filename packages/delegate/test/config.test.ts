@@ -77,11 +77,11 @@ describe('foreground detach setting', () => {
   });
 
   it('defaults on, accepts off/null, and falls back for invalid shortcuts', () => {
-    expect(resolveDelegateConfig().detachForegroundShortcut).toBe('ctrl+b');
+    expect(resolveDelegateConfig().detachForegroundShortcut).toBe('ctrl+shift+b');
     expect(resolveDelegateConfig({ file: { detachForegroundShortcut: null } }).detachForegroundShortcut).toBeNull();
     expect(resolveDelegateConfig({ env: { PI_DELEGATE_DETACH_SHORTCUT: 'off' } }).detachForegroundShortcut).toBeNull();
     expect(resolveDelegateConfig({ file: { detachForegroundShortcut: 'alt+b' }, explicit: { detachForegroundShortcut: 'not+a+shortcut' } }).detachForegroundShortcut).toBe('alt+b');
-    expect(resolveDelegateConfig({ env: { PI_DELEGATE_DETACH_SHORTCUT: 'not+a+shortcut' } }).detachForegroundShortcut).toBe('ctrl+b');
+    expect(resolveDelegateConfig({ env: { PI_DELEGATE_DETACH_SHORTCUT: 'not+a+shortcut' } }).detachForegroundShortcut).toBe('ctrl+shift+b');
   });
 
   it('normalizes modifier order and rejects duplicates', () => {

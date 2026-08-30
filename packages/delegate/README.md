@@ -62,7 +62,7 @@ Opens the interactive settings panel. Changes are saved to:
 
 ## Move foreground work to the background
 
-A model may choose foreground execution when it needs a child’s answer before responding. While that delegation is running, use the configured shortcut—`Ctrl+B` by default—to move the active delegation to the background without cancelling it.
+A model may choose foreground execution when it needs a child’s answer before responding. While that delegation is running, use the configured shortcut—`Ctrl+Shift+B` by default—to move the active delegation to the background without cancelling it.
 
 Choose another shortcut in `/delegate settings`, such as:
 
@@ -195,7 +195,7 @@ Example:
     "balanced": "provider/balanced-model",
     "highest-capability": "provider/capable-model"
   },
-  "detachForegroundShortcut": "ctrl+b",
+  "detachForegroundShortcut": "ctrl+shift+b",
   "collapsedView": {
     "elapsed": true,
     "tokens": true,

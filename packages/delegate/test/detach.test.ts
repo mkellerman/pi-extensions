@@ -101,7 +101,7 @@ async function setup() {
     registerCommand: (name: string, command: unknown) => { mockState.commands.set(name, command); },
     registerTool: (tool: typeof mockState.tool) => { mockState.tool = tool; },
   } as never);
-  return { agentDir, shortcut: mockState.shortcuts.get('ctrl+b')!, tool: mockState.tool! };
+  return { agentDir, shortcut: mockState.shortcuts.get('ctrl+shift+b')!, tool: mockState.tool! };
 }
 
 async function startForeground(tool: NonNullable<typeof mockState.tool>, ctx: TestContext, signal?: AbortSignal) {

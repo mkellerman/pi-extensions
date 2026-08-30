@@ -139,7 +139,7 @@ async function setupExtension() {
     registerCommand: vi.fn(),
     registerTool: (tool: NonNullable<typeof mockState.tool>) => { mockState.tool = tool; },
   } as never);
-  return { agentDir, shortcut: mockState.shortcuts.get('ctrl+b')!, tool: mockState.tool! };
+  return { agentDir, shortcut: mockState.shortcuts.get('ctrl+shift+b')!, tool: mockState.tool! };
 }
 
 class SteeringRequestLedger {
