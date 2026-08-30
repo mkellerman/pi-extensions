@@ -226,5 +226,4 @@ export default function (
 		},
 	});
 
-	setEditorToolsActive(false);
 }

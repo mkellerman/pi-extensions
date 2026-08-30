@@ -112,8 +112,6 @@ describe("pi-ide extension", () => {
 		const h = makeHarness();
 		expect([...h.tools.keys()]).toEqual(expect.arrayContaining(["ide_diagnostics", "ide_execute", "ide_workspace", "ide_git", "ide_project", "ide_lsp", "ide_vscode"]));
 		expect(h.commands.has("ide")).toBe(true);
-		expect(h.activeTools()).not.toContain("ide_diagnostics");
-		expect(h.activeTools()).not.toContain("ide_execute");
 	});
 
 	it("connects on session_start and answers ide_diagnostics", async () => {
