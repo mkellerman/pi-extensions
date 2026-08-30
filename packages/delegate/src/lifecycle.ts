@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { normalizeRunEvent, normalizeRunEvents, RUN_EVENT_LIMITS, runEvent, type RunEvent, type RunEventInput } from './run-events.js';
 import type { BudgetSnapshot, ChildSnapshot, DelegateRunSnapshot, ExecutionMode, EvidencePacket, UsageSnapshot } from './types.js';
 import { EVIDENCE_SCHEMA_VERSION } from './types.js';
 
@@ -14,6 +15,67 @@ function cloneRun(run: DelegateRunSnapshot): DelegateRunSnapshot {
   return JSON.parse(JSON.stringify(run)) as DelegateRunSnapshot;
 }
 
+function normalizePersistedRun(run: DelegateRunSnapshot): DelegateRunSnapshot {
+  const next = cloneRun(run);
+  if ('runEvents' in next) {
+    const events = Array.isArray(next.runEvents) ? compactRunEvents(next.runEvents) : [];
+    if (events.length > 0) next.runEvents = events;
+    else delete next.runEvents;
+  }
+  return next;
+}
+
+function isTerminalEvent(event: RunEvent): boolean {
+  return event.type === 'child.settled'
+    || event.type === 'evidence.validated'
+    || event.type === 'run.cancelled'
+    || event.type === 'run.settled'
+    || event.type === 'run.recovered'
+    || event.type.endsWith('.settled')
+    || event.type.endsWith('.cancelled')
+    || event.type.endsWith('.completed')
+    || event.type.endsWith('.failed')
+    || event.type.endsWith('.blocked');
+}
+
+function isPolicySignificantEvent(event: RunEvent): boolean {
+  return event.type.startsWith('admission.')
+    || event.type.startsWith('budget.')
+    || event.type.startsWith('policy.')
+    || event.type === 'run.detached'
+    || event.reasonCode?.startsWith('delegate.admission.') === true
+    || event.reasonCode?.startsWith('delegate.capability.') === true
+    || event.reasonCode?.startsWith('delegate.budget.') === true
+    || event.reasonCode === 'delegate.ownership.refused'
+    || event.reasonCode === 'delegate.cancellation.requested';
+}
+
+export function compactRunEvents(events: readonly RunEvent[]): RunEvent[] {
+  const normalized = events
+    .map(normalizeRunEvent)
+    .filter((event): event is RunEvent => Boolean(event))
+    .map((event, index) => ({ ...event, sequence: index }));
+  if (normalized.length <= RUN_EVENT_LIMITS.events) return normalized;
+
+  const significant = normalized.filter((event) => isTerminalEvent(event) || isPolicySignificantEvent(event));
+  const significantKeep = significant.slice(-RUN_EVENT_LIMITS.events);
+  const significantSequences = new Set(significantKeep.map((event) => event.sequence));
+  const roomForRecentRoutine = Math.max(0, RUN_EVENT_LIMITS.events - significantKeep.length);
+  const recentRoutine = normalized
+    .filter((event) => !significantSequences.has(event.sequence))
+    .slice(-roomForRecentRoutine);
+
+  return [...significantKeep, ...recentRoutine]
+    .sort((a, b) => a.at === b.at ? a.sequence - b.sequence : a.at - b.at)
+    .map((event, index) => ({ ...event, sequence: index }));
+}
+
+function appendLifecycleEvent(run: DelegateRunSnapshot, input: Omit<RunEventInput, 'sequence'>): void {
+  const normalized = normalizeRunEvents(run.runEvents ?? []);
+  const next = runEvent({ ...input, sequence: normalized.length === 0 ? 0 : normalized[normalized.length - 1]!.sequence + 1 });
+  run.runEvents = compactRunEvents([...normalized, next]);
+}
+
 function processIsAlive(pid: number | undefined): boolean {
   if (!pid) return false;
   try {
@@ -25,16 +87,27 @@ function processIsAlive(pid: number | undefined): boolean {
 }
 
 function reconcileAfterRestart(run: DelegateRunSnapshot): DelegateRunSnapshot {
-  if (run.status !== 'running' || processIsAlive(run.hostPid)) return run;
-  const next = cloneRun(run);
+  const next = normalizePersistedRun(run);
+  if (next.status !== 'running' || processIsAlive(next.hostPid)) return next;
+  const affectedChildren: string[] = [];
   for (const child of next.children) {
     if (child.status === 'queued' || child.status === 'running') {
       child.status = 'failed';
       child.error = 'Host restarted before the delegation settled.';
+      affectedChildren.push(child.childId);
     }
   }
+  if (affectedChildren.length === 0) return next;
   next.status = 'failed';
   next.completedAt ??= Date.now();
+  appendLifecycleEvent(next, {
+    at: next.completedAt,
+    type: 'run.recovered',
+    actor: 'runtime',
+    reasonCode: 'delegate.handoff.failed',
+    message: 'Recovered a running delegation whose host process was no longer alive; active children were marked failed.',
+    data: { affectedChildren },
+  });
   return next;
 }
 
@@ -121,12 +194,23 @@ export function applySharedBudgetExhaustion(run: DelegateRunSnapshot, reason: st
     run.budget.reason = reason;
   }
   let changed = 0;
+  const affectedChildren: string[] = [];
   for (const child of run.children) {
     if (child.status !== 'queued' && child.status !== 'running') continue;
     child.status = 'partial';
     child.error = reason;
     child.evidence = sharedBudgetPartialEvidence(reason);
+    affectedChildren.push(child.childId);
     changed++;
+  }
+  if (changed > 0) {
+    appendLifecycleEvent(run, {
+      type: 'budget.exhausted',
+      actor: 'runtime',
+      reasonCode: 'delegate.budget.shared_exhausted',
+      message: reason,
+      data: { affectedChildren },
+    });
   }
   reconcileSnapshotMetrics(run);
   return changed;
@@ -165,7 +249,7 @@ export class RunRegistry {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
       if (!validRun(parsed)) return undefined;
-      return recover ? reconcileAfterRestart(parsed) : parsed;
+      return recover ? reconcileAfterRestart(parsed) : normalizePersistedRun(parsed);
     } catch {
       return undefined;
     }
@@ -222,7 +306,7 @@ export class RunRegistry {
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`);
-      fs.writeFileSync(tmp, JSON.stringify(run, null, 2));
+      fs.writeFileSync(tmp, JSON.stringify(normalizePersistedRun(run), null, 2));
       fs.renameSync(tmp, file);
     } catch {
       /* persistence is best-effort; live orchestration must continue */
@@ -235,9 +319,22 @@ export class RunRegistry {
       ...(ownerSession ? { ownerSession } : {}),
       ...(budget ? { budget } : {}),
     };
+    appendLifecycleEvent(run, {
+      at: run.createdAt,
+      type: 'run.created',
+      actor: 'parent',
+      message: 'Delegation run created.',
+      data: { execution, childCount: children.length, sharedBudget: Boolean(budget) },
+    });
     this.#remember(run);
     this.#writeRun(run);
     return run;
+  }
+
+  appendEvent(run: DelegateRunSnapshot, input: Omit<RunEventInput, 'sequence'>): RunEvent[] {
+    appendLifecycleEvent(run, input);
+    this.touch(run);
+    return run.runEvents ?? [];
   }
 
   touch(run: DelegateRunSnapshot): void {
@@ -271,6 +368,14 @@ export class RunRegistry {
     else if (statuses.every((status) => status === 'failed' || status === 'blocked' || status === 'cancelled')) run.status = 'failed';
     else run.status = 'partial';
     run.completedAt ??= Date.now();
+    appendLifecycleEvent(run, {
+      at: run.completedAt,
+      type: 'run.settled',
+      actor: 'runtime',
+      reasonCode: run.status === 'cancelled' ? 'delegate.cancellation.requested' : undefined,
+      message: `Delegation run settled with status ${run.status}.`,
+      data: { status: run.status },
+    });
     this.touch(run);
   }
 }
